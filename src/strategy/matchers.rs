@@ -164,20 +164,14 @@ fn match_boolean(conditional: Conditional, values: &[Value], supplied: bool) -> 
 }
 
 fn match_address(conditional: Conditional, values: &[Value], (first, last): (u32, u32)) -> bool {
-    // an invalid block means no match, whatever the conditional, unless a block before it decided
-    let mut contained = false;
-    for value in strings(values) {
-        let Some(block) = Block::parse(&value) else {
-            return false;
-        };
-        if block.contains(first) && block.contains(last) {
-            contained = true;
-            break;
-        }
-    }
+    let blocks: Vec<Option<Block>> = strings(values).iter().map(|value| Block::parse(value)).collect();
+    let within = |block: &Block| block.contains(first) && block.contains(last);
     match conditional {
-        Conditional::Equals | Conditional::Includes => contained,
-        Conditional::NotEquals | Conditional::Excludes => !contained,
+        Conditional::Equals | Conditional::Includes => blocks.iter().flatten().any(within),
+        // nothing can be said to be outside a block that cannot be read
+        Conditional::NotEquals | Conditional::Excludes => {
+            blocks.iter().all(|block| block.as_ref().is_some_and(|block| !within(block)))
+        }
         _ => false,
     }
 }

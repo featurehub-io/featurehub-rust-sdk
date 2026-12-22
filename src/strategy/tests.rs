@@ -199,3 +199,20 @@ fn percentage_keys() {
     assert_eq!(key(json!({"country": 0}), &["country"]), "<none>");
     assert_eq!(key(json!({"country": ["a", "b"]}), &["country"]), "a,b");
 }
+
+#[test]
+fn an_invalid_address_block_contains_nothing_and_rules_nothing_out() {
+    for (conditional, values, supplied, expected) in [
+        ("EQUALS", ["2001:db8::/32", "10.0.0.0/8"], "10.1.1.1", true),
+        ("INCLUDES", ["10.0.0.0/33", "10.0.0.0/8"], "10.1.1.1", true),
+        ("EQUALS", ["2001:db8::/32", "10.0.0.0/8"], "8.8.8.8", false),
+        ("NOT_EQUALS", ["2001:db8::/32", "10.0.0.0/8"], "8.8.8.8", false),
+        ("EXCLUDES", ["10.0.0.0/33", "10.0.0.0/8"], "8.8.8.8", false),
+        ("EXCLUDES", ["192.168.0.0/16", "10.0.0.0/8"], "8.8.8.8", true),
+    ] {
+        for values in [values, [values[1], values[0]]] {
+            let matched = matches_one("IP_ADDRESS", conditional, &json!(values), &json!(supplied));
+            assert_eq!(matched, expected, "{conditional} {values:?} {supplied}");
+        }
+    }
+}
