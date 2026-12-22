@@ -86,7 +86,7 @@ pub(crate) struct Status {
     pub(crate) has_features: bool,
     /// The features of a new context have not arrived.
     pub(crate) awaiting_context: bool,
-    /// The source has sent a full set for the context: until it has, there may be a store's.
+    /// The source has sent a full set for the context. Until it has, those held are a store's.
     pub(crate) fetched: bool,
     pub(crate) epoch: u64,
 }
@@ -219,17 +219,13 @@ impl FeatureRepository {
 
     /// The features, if they are those of the context with this header. While a change of context is waiting for
     /// its features, no context is served; once the source has stopped, only the one the features belong to is.
-    ///
-    /// With `fetched`, a store's features do not do: only the source's, if it can still send them.
-    pub(crate) fn view_for(&self, header: &str, fetched: bool) -> Option<Features> {
+    pub(crate) fn view_for(&self, header: &str) -> Option<Features> {
         let state = self.lock();
         let serves = state.status.has_features
             && if state.status.stopped() {
                 state.held_for == header
             } else {
-                state.context.header == header
-                    && !state.status.awaiting_context
-                    && (state.status.fetched || !fetched)
+                state.context.header == header && !state.status.awaiting_context
             };
         serves.then(|| state.features.clone())
     }
@@ -380,14 +376,9 @@ impl FeatureRepository {
             events.extend(changes(&held, &set));
         }
         state.features = Arc::new(set);
-        // a store's features are not known to be a new context's: only the source's end the change
-        let for_context = from_source || !state.status.awaiting_context || !state.status.has_features;
         state.status.has_features = true;
         state.status.fetched |= from_source;
-        if !for_context {
-            self.publish(state, events);
-            return true;
-        }
+        // a store's features are the current context's too, so they end a change of context as the source's do
         state.held_for = state.context.header.clone();
         state.status.awaiting_context = false;
         let readiness = if state.status.stopped() { Readiness::Stale } else { Readiness::Ready };
@@ -486,7 +477,7 @@ impl FeatureRepository {
         self.publish(state, events);
     }
 
-    /// The first context, which any features already held are taken to be for.
+    /// The first context, set before any store is attached.
     pub(crate) fn start_context(&self, header: &str, attributes: BTreeMap<String, Vec<String>>) {
         let mut state = self.lock();
         let epoch = state.context.epoch;

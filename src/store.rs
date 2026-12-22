@@ -48,6 +48,10 @@ pub trait FeatureStore: Send + Sync + 'static {
     /// [`set_features`](FeatureRepository::set_features) and [`Source::Store`](crate::Source::Store); then, if it
     /// keeps a copy, [subscribes](FeatureRepository::subscribe) to follow the updates that are not its own.
     ///
+    /// Whatever a store supplies is taken to be the current context's. If the target
+    /// [sends the context](StoreTarget::sends_context), only supply features stored for the one that
+    /// [`context_header`](FeatureRepository::context_header) gives.
+    ///
     /// If it fails, that is logged and the provider carries on without the store.
     async fn attach(&self, target: StoreTarget) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
 

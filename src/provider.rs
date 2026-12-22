@@ -297,6 +297,15 @@ impl FeatureHubProvider {
         let deadline = self.deadline();
         let Config { repository, transport, stores, .. } = &self.0.config;
         if !self.0.started.swap(true, Ordering::SeqCst) {
+            if self.0.config.sends_context {
+                match FeatureContext::from_open_feature(context) {
+                    Ok(context) => {
+                        let wire = context.wire();
+                        repository.start_context(&header_of(&wire), wire);
+                    }
+                    Err(error) => log::warn!("the global evaluation context is not used: {error}"),
+                }
+            }
             let target = StoreTarget {
                 repository: repository.clone(),
                 host: self.0.config.host.clone(),
@@ -309,16 +318,6 @@ impl FeatureHubProvider {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => log::error!("could not attach a feature store: {error}"),
                     Err(_) => log::error!("a feature store did not attach in time"),
-                }
-            }
-            if self.0.config.sends_context {
-                match FeatureContext::from_open_feature(context) {
-                    Ok(context) => {
-                        let wire = context.wire();
-                        // features a store gave are taken to be this context's
-                        repository.start_context(&header_of(&wire), wire);
-                    }
-                    Err(error) => log::warn!("the global evaluation context is not used: {error}"),
                 }
             }
             if let (Some(transport), false) = (transport, self.is_closed()) {
@@ -355,6 +354,8 @@ impl FeatureHubProvider {
     /// (`single_context`), and gives them.
     ///
     /// Resolutions take turns: one for another context starts a change, and it and those behind it wait.
+    ///
+    /// With `ask_again`, the source is asked again if its request failed. A store's features do until it answers.
     async fn await_context(
         &self,
         context: &FeatureContext,
@@ -364,7 +365,17 @@ impl FeatureHubProvider {
         let repository = self.repository();
         let wire = context.wire();
         let header = header_of(&wire);
-        if let Some(features) = repository.view_for(&header, ask_again) {
+        let ask_source = || {
+            if let (Some(transport), false) = (&self.0.config.transport, repository.status().stopped()) {
+                let transport = transport.clone();
+                // it carries on if this resolution stops waiting
+                tokio::spawn(async move { transport.context_changed().await });
+            }
+        };
+        if let Some(features) = repository.view_for(&header) {
+            if ask_again && !repository.status().fetched {
+                ask_source();
+            }
             return Ok(features);
         }
 
@@ -372,18 +383,15 @@ impl FeatureHubProvider {
         let late = || not_ready("the features for this evaluation context have not arrived");
         let _turn = timeout_at(deadline, self.0.turn.lock()).await.map_err(|_| late())?;
         let changed = repository.change_context(&header, wire);
-        if (changed || ask_again) && !repository.status().stopped() {
-            if let Some(transport) = self.0.config.transport.clone() {
-                // it carries on if this resolution stops waiting
-                tokio::spawn(async move { transport.context_changed().await });
-            }
+        if changed || ask_again {
+            ask_source();
         }
 
         let mut status = repository.watch();
         loop {
             // before looking, so that a change after it is seen
             let stopped = status.borrow_and_update().stopped();
-            if let Some(features) = repository.view_for(&header, ask_again) {
+            if let Some(features) = repository.view_for(&header) {
                 return Ok(features);
             }
             if stopped {
