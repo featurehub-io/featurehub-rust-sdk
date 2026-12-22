@@ -10,7 +10,7 @@ homepage = "https://featurehub.io"
 readme = "README.md"
 keywords = ["feature-flags", "openfeature", "featurehub"]
 categories = ["config", "asynchronous"]
-exclude = ["tests/fixtures", ".github"]
+exclude = ["tests/fixtures", ".github", "Dockerfile", ".dockerignore"]
 
 [dependencies]
 async-trait = "0.1"

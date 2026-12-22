@@ -337,6 +337,18 @@ FEATUREHUB_EDGE_URL=https://edge.example.com FEATUREHUB_CLIENT_API_KEY='default/
     cargo run --example todo-server
 ```
 
+The end-to-end tests that every FeatureHub SDK shares run against it and a real FeatureHub. They change features with
+this SDK, and check that the todo server picks each change up:
+
+```sh
+FEATUREHUB_EDGE_URL=https://edge.example.com FEATUREHUB_CLIENT_API_KEY='default/environment/key*secret' \
+    cargo test --test todo_server -- --ignored --test-threads=1 --nocapture
+```
+
+Only use an environment made for testing: they change its `FEATURE_TITLE_TO_UPPERCASE`, `FEATURE_STRING`,
+`FEATURE_NUMBER` and `FEATURE_JSON` features. The API key's service account needs permission to change values, lock
+and unlock. The [e2e-tests workflow](.github/workflows/e2e-tests.yaml) sets all of this up for each pull request.
+
 License
 -------
 

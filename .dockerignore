@@ -1,0 +1,7 @@
+*
+!Cargo.toml
+!Cargo.lock
+!README.md
+!src
+!examples
+!tests
