@@ -272,47 +272,86 @@ async fn asking_for_a_context_twice_waits_for_the_one_request() {
 }
 
 #[tokio::test]
-async fn the_first_context_can_be_asked_for_again_when_only_a_store_has_answered() {
-    let server =
-        Server::start(|asked| if asked.number == 1 { Answer::status(500) } else { evaluated(asked) }).await;
+async fn a_context_can_be_asked_for_again_without_waiting_while_a_stores_features_are_held() {
+    let server = Server::start(|asked| match asked.number {
+        1 => Answer::status(500),
+        _ => evaluated(asked).after(millis(200)),
+    })
+    .await;
     let shelf = Shelf { value: "char-siu", closed: Arc::default() };
     let provider = initialised(once(&server, SERVER_KEY).store(shelf)).await;
+    let nobody = EvaluationContext::default();
     server.wait_for(1).await;
-    assert_eq!(read_as(&provider, &EvaluationContext::default()).await, Ok("char-siu".into()));
+    tokio::time::sleep(millis(50)).await;
+    assert_eq!(read_as(&provider, &nobody).await, Ok("char-siu".into()));
     assert_eq!(server.count(), 1);
-    for _ in 0..2 {
-        provider.set_context(&EvaluationContext::default()).await.unwrap();
-        assert_eq!(read_as(&provider, &EvaluationContext::default()).await, Ok("for nobody".into()));
-    }
+
+    let started = Instant::now();
+    provider.set_context(&nobody).await.unwrap();
+    assert_eq!(read_as(&provider, &nobody).await, Ok("char-siu".into()));
+    assert!(started.elapsed() < millis(150), "nothing has to wait");
+    let repository = provider.repository().clone();
+    eventually("the source's own", || repository.feature("dish").unwrap().value == "for nobody").await;
+    provider.set_context(&nobody).await.unwrap();
+    tokio::time::sleep(millis(50)).await;
     assert_eq!(server.count(), 2);
 }
 
 #[tokio::test]
-async fn a_stores_features_are_not_taken_for_a_new_contexts() {
+async fn a_stores_features_are_the_current_contexts() {
     let server = Server::start(|asked| match asked.number {
         1 => evaluated(asked),
-        2 => evaluated(asked).after(millis(300)),
+        2 => evaluated(asked).after(millis(400)),
         _ => Answer::status(403),
     })
     .await;
     let provider = initialised(once(&server, SERVER_KEY)).await;
-    let shared = |value: &str| {
-        let feature = FeatureState::new("id-dish", "dish", 9, FeatureType::String).with_value(value);
-        provider.repository().set_features(vec![feature], Source::Store("shelf"));
+    let repository = provider.repository().clone();
+    let stored = |value: &str| {
+        let feature = FeatureState::new("id-dish", "dish", 0, FeatureType::String).with_value(value);
+        repository.set_features(vec![feature.clone()], Source::Store("shelf"));
+        repository.set_features(vec![FeatureState { version: 1, ..feature }], Source::Store("shelf"));
     };
     let store = async {
         tokio::time::sleep(millis(100)).await;
-        shared("somebody else's");
+        assert_eq!(repository.readiness(), Readiness::Stale);
+        stored("stored for orm");
+        assert_eq!(repository.readiness(), Readiness::Ready);
     };
-    // FeatureHub's own set is what ends the change: here its features are older than the store's
     let started = Instant::now();
-    let (_, ()) = tokio::join!(read(&provider, "orm"), store);
-    assert!(started.elapsed() >= millis(290));
+    let (value, ()) = tokio::join!(read(&provider, "orm"), store);
+    assert_eq!(value, Ok("stored for orm".into()));
+    assert!(started.elapsed() < millis(350), "the store ends the wait");
+    // and the source's own replaces it
+    eventually("the source's own", || repository.feature("dish").unwrap().value == "for orm").await;
 
-    // nor once the connection has stopped, with the context changed since
+    // once the connection has stopped too, though readiness stays Stale
     assert_eq!(read(&provider, "fiona").await, Err(EvaluationErrorCode::ProviderNotReady));
-    shared("nobody's");
-    assert_eq!(read(&provider, "fiona").await, Err(EvaluationErrorCode::ProviderNotReady));
+    stored("stored for fiona");
+    assert_eq!(read(&provider, "fiona").await, Ok("stored for fiona".into()));
+    assert_eq!(repository.readiness(), Readiness::Stale);
+    assert_eq!(read(&provider, "orm").await, Err(EvaluationErrorCode::ProviderNotReady));
+}
+
+/// Supplies what it has for the context it is attached for.
+struct PerContext;
+
+#[async_trait]
+impl FeatureStore for PerContext {
+    async fn attach(&self, target: StoreTarget) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let value = target.repository.context_header().unwrap_or("no context".into());
+        let feature = FeatureState::new("id-dish", "dish", 0, FeatureType::String).with_value(value);
+        target.repository.set_features(vec![feature], Source::Store("per-context"));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_store_knows_the_context_when_it_is_attached() {
+    let server = Server::start(|_| Answer::never()).await;
+    let mut provider = once(&server, SERVER_KEY).store(PerContext).build().unwrap();
+    provider.initialize(&user("ling")).await;
+    assert_eq!(read(&provider, "ling").await, Ok("userkey=ling".into()));
 }
 
 #[tokio::test]
