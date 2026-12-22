@@ -1,0 +1,780 @@
+{
+  "spec": "rollout-strategies.yaml 2.1.0",
+  "matchers": [
+    {
+      "type": "STRING",
+      "conditional": "GREATER",
+      "values": [
+        "a",
+        "b"
+      ],
+      "supplied": "A",
+      "result": false
+    },
+    {
+      "type": "STRING",
+      "conditional": "NOT_EQUALS",
+      "values": [],
+      "supplied": "a",
+      "result": true
+    },
+    {
+      "type": "STRING",
+      "conditional": "NOT_EQUALS",
+      "values": [
+        "a",
+        "b"
+      ],
+      "supplied": "a",
+      "result": false
+    },
+    {
+      "type": "STRING",
+      "conditional": "REGEX",
+      "values": [
+        "1"
+      ],
+      "supplied": "10",
+      "result": true
+    },
+    {
+      "type": "STRING",
+      "conditional": "REGEX",
+      "values": [
+        "^1$"
+      ],
+      "supplied": "10",
+      "result": false
+    },
+    {
+      "type": "STRING",
+      "conditional": "EXCLUDES",
+      "values": [],
+      "supplied": "a",
+      "result": true
+    },
+    {
+      "type": "NUMBER",
+      "conditional": "EQUALS",
+      "values": [
+        1,
+        2
+      ],
+      "supplied": "1.0",
+      "result": true
+    },
+    {
+      "type": "NUMBER",
+      "conditional": "GREATER",
+      "values": [
+        10
+      ],
+      "supplied": "12abc",
+      "result": false
+    },
+    {
+      "type": "NUMBER",
+      "conditional": "EQUALS",
+      "values": [
+        1000
+      ],
+      "supplied": "1e3",
+      "result": false
+    },
+    {
+      "type": "NUMBER",
+      "conditional": "EQUALS",
+      "values": [
+        "1e3"
+      ],
+      "supplied": 1000,
+      "result": false
+    },
+    {
+      "type": "NUMBER",
+      "conditional": "STARTS_WITH",
+      "values": [
+        1,
+        2
+      ],
+      "supplied": "100.0",
+      "result": false
+    },
+    {
+      "type": "NUMBER",
+      "conditional": "EXCLUDES",
+      "values": [
+        1,
+        2
+      ],
+      "supplied": 0,
+      "result": false
+    },
+    {
+      "type": "NUMBER",
+      "conditional": "EQUALS",
+      "values": [
+        "2.50"
+      ],
+      "supplied": 2.5,
+      "result": true
+    },
+    {
+      "type": "NUMBER",
+      "conditional": "EQUALS",
+      "values": [
+        0.1
+      ],
+      "supplied": "0.10000000000000001",
+      "result": true
+    },
+    {
+      "type": "NUMBER",
+      "conditional": "NOT_EQUALS",
+      "values": [
+        0.1
+      ],
+      "supplied": "0.1",
+      "result": false
+    },
+    {
+      "type": "NUMBER",
+      "conditional": "EQUALS",
+      "values": [
+        0.3
+      ],
+      "supplied": 0.30000000000000004,
+      "result": false
+    },
+    {
+      "type": "NUMBER",
+      "conditional": "NOT_EQUALS",
+      "values": [
+        1,
+        2
+      ],
+      "supplied": "abc",
+      "result": false
+    },
+    {
+      "type": "SEMANTIC_VERSION",
+      "conditional": "EQUALS",
+      "values": [
+        "1.2"
+      ],
+      "supplied": "1.2",
+      "result": true
+    },
+    {
+      "type": "SEMANTIC_VERSION",
+      "conditional": "EQUALS",
+      "values": [
+        "2.0"
+      ],
+      "supplied": "2.0.0",
+      "result": true
+    },
+    {
+      "type": "SEMANTIC_VERSION",
+      "conditional": "EQUALS",
+      "values": [
+        "1.2.3"
+      ],
+      "supplied": "1.2.3-beta",
+      "result": false
+    },
+    {
+      "type": "SEMANTIC_VERSION",
+      "conditional": "GREATER",
+      "values": [
+        "1.2"
+      ],
+      "supplied": "1.2.3-beta",
+      "result": true
+    },
+    {
+      "type": "SEMANTIC_VERSION",
+      "conditional": "NOT_EQUALS",
+      "values": [
+        "1.10.0",
+        "1.2.0"
+      ],
+      "supplied": "1.10.0",
+      "result": false
+    },
+    {
+      "type": "SEMANTIC_VERSION",
+      "conditional": "NOT_EQUALS",
+      "values": [
+        "1.2.3"
+      ],
+      "supplied": "x.y",
+      "result": false
+    },
+    {
+      "type": "SEMANTIC_VERSION",
+      "conditional": "INCLUDES",
+      "values": [
+        "^1.2.0"
+      ],
+      "supplied": "1.3.0",
+      "result": true
+    },
+    {
+      "type": "SEMANTIC_VERSION",
+      "conditional": "INCLUDES",
+      "values": [
+        "^1.2.0"
+      ],
+      "supplied": "1.2.3-beta.1",
+      "result": false
+    },
+    {
+      "type": "SEMANTIC_VERSION",
+      "conditional": "INCLUDES",
+      "values": [
+        ">=1.2.3-beta.2"
+      ],
+      "supplied": "1.2.3-beta.10",
+      "result": true
+    },
+    {
+      "type": "SEMANTIC_VERSION",
+      "conditional": "INCLUDES",
+      "values": [
+        "1.2"
+      ],
+      "supplied": "1.2.3",
+      "result": true
+    },
+    {
+      "type": "SEMANTIC_VERSION",
+      "conditional": "EQUALS",
+      "values": [
+        "1.2"
+      ],
+      "supplied": "1.2.3",
+      "result": false
+    },
+    {
+      "type": "SEMANTIC_VERSION",
+      "conditional": "EXCLUDES",
+      "values": [
+        "1.x || >=3.0.0"
+      ],
+      "supplied": "2.0.0",
+      "result": true
+    },
+    {
+      "type": "DATE",
+      "conditional": "EQUALS",
+      "values": [
+        "2020-06-15"
+      ],
+      "supplied": "2020-06-15T23:30:00+10:00",
+      "result": true
+    },
+    {
+      "type": "DATE",
+      "conditional": "EQUALS",
+      "values": [
+        "2020-06-15"
+      ],
+      "supplied": "2020-06-15T10:00:00Z",
+      "result": true
+    },
+    {
+      "type": "DATETIME",
+      "conditional": "EQUALS",
+      "values": [
+        "2019-01-01T01:01:01Z"
+      ],
+      "supplied": "2019-01-01T01:01:01.123Z",
+      "result": true
+    },
+    {
+      "type": "DATETIME",
+      "conditional": "EQUALS",
+      "values": [
+        "2021-05-05T10:00:00Z",
+        "2022-01-01T00:00:00Z"
+      ],
+      "supplied": "2021-05-05T10:00:00+02:00",
+      "result": false
+    },
+    {
+      "type": "BOOLEAN",
+      "conditional": "EQUALS",
+      "values": [
+        false
+      ],
+      "supplied": "x",
+      "result": false
+    },
+    {
+      "type": "BOOLEAN",
+      "conditional": "EQUALS",
+      "values": [
+        true
+      ],
+      "supplied": "TRUE",
+      "result": true
+    },
+    {
+      "type": "BOOLEAN",
+      "conditional": "GREATER",
+      "values": [
+        "true"
+      ],
+      "supplied": "true",
+      "result": false
+    },
+    {
+      "type": "IP_ADDRESS",
+      "conditional": "INCLUDES",
+      "values": [
+        "10.0.0.0/8"
+      ],
+      "supplied": "0x0a.0.0.1",
+      "result": true
+    },
+    {
+      "type": "IP_ADDRESS",
+      "conditional": "INCLUDES",
+      "values": [
+        "10.0.0.0/8"
+      ],
+      "supplied": "010.0.0.1",
+      "result": false
+    },
+    {
+      "type": "IP_ADDRESS",
+      "conditional": "INCLUDES",
+      "values": [
+        "10.0.0.0/24",
+        "192.168.0.0/16"
+      ],
+      "supplied": "192.168.0.0/24",
+      "result": true
+    }
+  ],
+  "utc": [
+    {
+      "type": "DATETIME",
+      "conditional": "EQUALS",
+      "values": [
+        "2021-05-05T10:00:00Z"
+      ],
+      "supplied": "2021-05-05T10:00:00",
+      "result": true
+    },
+    {
+      "type": "DATETIME",
+      "conditional": "EQUALS",
+      "values": [
+        "2021-05-05T10:00:00"
+      ],
+      "supplied": "2021-05-05T10:00:00Z",
+      "result": true
+    },
+    {
+      "type": "DATETIME",
+      "conditional": "GREATER",
+      "values": [
+        "2021-05-05T10:00:00Z"
+      ],
+      "supplied": "2021-05-05T10:00:01.5",
+      "result": true
+    },
+    {
+      "type": "DATE",
+      "conditional": "EQUALS",
+      "values": [
+        "2020-06-15"
+      ],
+      "supplied": "2020-06-15T23:30:00",
+      "result": true
+    },
+    {
+      "type": "DATETIME",
+      "conditional": "EQUALS",
+      "values": [
+        "2021-05-05T10:00:00Z"
+      ],
+      "supplied": "2021-05-05 10:00:00Z",
+      "result": false
+    },
+    {
+      "type": "DATE",
+      "conditional": "EQUALS",
+      "values": [
+        "2020-06-15"
+      ],
+      "supplied": 1592179200000,
+      "result": false
+    }
+  ],
+  "lists": [
+    {
+      "type": "STRING",
+      "conditional": "EXCLUDES",
+      "values": [
+        "admin"
+      ],
+      "supplied": [
+        "admin",
+        "viewer"
+      ],
+      "result": false
+    },
+    {
+      "type": "STRING",
+      "conditional": "EXCLUDES",
+      "values": [
+        "admin"
+      ],
+      "supplied": [
+        "viewer",
+        "editor"
+      ],
+      "result": true
+    },
+    {
+      "type": "STRING",
+      "conditional": "NOT_EQUALS",
+      "values": [
+        "nz"
+      ],
+      "supplied": [
+        "au",
+        "nz"
+      ],
+      "result": false
+    },
+    {
+      "type": "STRING",
+      "conditional": "EQUALS",
+      "values": [
+        "nz"
+      ],
+      "supplied": [
+        "au",
+        "nz"
+      ],
+      "result": true
+    },
+    {
+      "type": "STRING",
+      "conditional": "EXCLUDES",
+      "values": [
+        "admin"
+      ],
+      "supplied": [],
+      "result": false
+    },
+    {
+      "type": "NUMBER",
+      "conditional": "EQUALS",
+      "values": [
+        5
+      ],
+      "supplied": [
+        "abc",
+        5
+      ],
+      "result": true
+    },
+    {
+      "type": "NUMBER",
+      "conditional": "NOT_EQUALS",
+      "values": [
+        5
+      ],
+      "supplied": [
+        "abc",
+        5
+      ],
+      "result": false
+    },
+    {
+      "type": "NUMBER",
+      "conditional": "NOT_EQUALS",
+      "values": [
+        5
+      ],
+      "supplied": [
+        "abc",
+        6
+      ],
+      "result": true
+    },
+    {
+      "type": "NUMBER",
+      "conditional": "NOT_EQUALS",
+      "values": [
+        5
+      ],
+      "supplied": [
+        "abc"
+      ],
+      "result": false
+    },
+    {
+      "type": "NUMBER",
+      "conditional": "EXCLUDES",
+      "values": [
+        5
+      ],
+      "supplied": [
+        6,
+        7
+      ],
+      "result": false
+    },
+    {
+      "type": "SEMANTIC_VERSION",
+      "conditional": "EXCLUDES",
+      "values": [
+        "^1.0.0"
+      ],
+      "supplied": [
+        "2.0.0",
+        "1.5.0"
+      ],
+      "result": false
+    },
+    {
+      "type": "SEMANTIC_VERSION",
+      "conditional": "EXCLUDES",
+      "values": [
+        "^1.0.0"
+      ],
+      "supplied": [
+        "2.0.0",
+        "x.y"
+      ],
+      "result": true
+    },
+    {
+      "type": "BOOLEAN",
+      "conditional": "NOT_EQUALS",
+      "values": [
+        true
+      ],
+      "supplied": [
+        false,
+        true
+      ],
+      "result": false
+    },
+    {
+      "type": "BOOLEAN",
+      "conditional": "NOT_EQUALS",
+      "values": [],
+      "supplied": [
+        false
+      ],
+      "result": false
+    },
+    {
+      "type": "DATE",
+      "conditional": "EQUALS",
+      "values": [
+        "2020-06-15"
+      ],
+      "supplied": [
+        "bogus"
+      ],
+      "result": false
+    },
+    {
+      "type": "DATE",
+      "conditional": "NOT_EQUALS",
+      "values": [
+        "2020-06-15"
+      ],
+      "supplied": [
+        "bogus",
+        "2020-06-16"
+      ],
+      "result": true
+    },
+    {
+      "type": "IP_ADDRESS",
+      "conditional": "NOT_EQUALS",
+      "values": [
+        "10.0.0.0/8"
+      ],
+      "supplied": [
+        "192.168.1.1",
+        "10.1.2.3"
+      ],
+      "result": false
+    },
+    {
+      "type": "IP_ADDRESS",
+      "conditional": "EXCLUDES",
+      "values": [
+        "10.0.0.0/8"
+      ],
+      "supplied": [
+        "::1",
+        "192.168.1.1"
+      ],
+      "result": true
+    }
+  ],
+  "regex": [
+    {
+      "pattern": "^[\\w-\\.]+$",
+      "supplied": "kwong-pastry.co",
+      "result": true
+    },
+    {
+      "pattern": "^[\\w-.]+$",
+      "supplied": "kwong-pastry.co",
+      "result": true
+    },
+    {
+      "pattern": "^a\\_b$",
+      "supplied": "a_b",
+      "result": true
+    },
+    {
+      "pattern": "^a[^]b$",
+      "supplied": "a\nb",
+      "result": true
+    },
+    {
+      "pattern": "^\\s$",
+      "supplied": " ",
+      "result": true
+    },
+    {
+      "pattern": "^\\s$",
+      "supplied": "﻿",
+      "result": true
+    },
+    {
+      "pattern": "^\\s$",
+      "supplied": "",
+      "result": false
+    },
+    {
+      "pattern": "^a++$",
+      "supplied": "aa",
+      "result": false
+    },
+    {
+      "pattern": "^a{2}+$",
+      "supplied": "aa",
+      "result": false
+    },
+    {
+      "pattern": "(?i)ling",
+      "supplied": "LING",
+      "result": false
+    },
+    {
+      "pattern": "[]",
+      "supplied": "a",
+      "result": false
+    },
+    {
+      "pattern": "^[^\\S\\n]$",
+      "supplied": " ",
+      "result": true
+    },
+    {
+      "pattern": "^[^\\S\\n]$",
+      "supplied": "\n",
+      "result": false
+    },
+    {
+      "pattern": "^\\Z$",
+      "supplied": "Z",
+      "result": true
+    },
+    {
+      "pattern": "^\\a$",
+      "supplied": "a",
+      "result": true
+    },
+    {
+      "pattern": "^\\h$",
+      "supplied": "h",
+      "result": true
+    },
+    {
+      "pattern": "^[\\d-a-c]$",
+      "supplied": "-",
+      "result": true
+    },
+    {
+      "pattern": "^[\\d-a-c]$",
+      "supplied": "b",
+      "result": false
+    },
+    {
+      "pattern": "^.$",
+      "supplied": "\r",
+      "result": false
+    },
+    {
+      "pattern": "^.$",
+      "supplied": " ",
+      "result": false
+    },
+    {
+      "pattern": "^\\w$",
+      "supplied": "é",
+      "result": false
+    },
+    {
+      "pattern": "é\\b",
+      "supplied": "é",
+      "result": false
+    },
+    {
+      "pattern": "^[a&&b]$",
+      "supplied": "&",
+      "result": true
+    },
+    {
+      "pattern": "^a{,2}$",
+      "supplied": "a{,2}",
+      "result": true
+    },
+    {
+      "pattern": "a(?<=a)?",
+      "supplied": "a",
+      "result": false
+    },
+    {
+      "pattern": "a(?=b)?",
+      "supplied": "a",
+      "result": true
+    }
+  ],
+  "dates": {
+    "invalid": [
+      "2020-13-45",
+      "2020-00-10",
+      "2020-02-30",
+      "2021-02-29",
+      "2020-04-31",
+      "2020-02-30T10:00:00Z",
+      "2021-05-05T24:00:00Z",
+      "2021-05-05T10:60:00Z",
+      "2021-05-05T23:59:60Z",
+      "2021-05-05T10:00:00+24:00",
+      "2021-05-05T10:00:00+05:75",
+      "2021-05-05T10:00:00+99:99"
+    ],
+    "valid": [
+      "2020-02-29",
+      "2021-05-05T23:59:59Z",
+      "2021-05-05T10:00:00+23:59"
+    ]
+  }
+}

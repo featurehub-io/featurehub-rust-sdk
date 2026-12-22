@@ -1,0 +1,350 @@
+//! Polling, active and passive (featurehub-protocol.yaml `polling_transport`), shared by FeatureHub Edge and the
+//! snapshot client; and polling FeatureHub Edge (`featurehub_edge.polling`).
+
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use reqwest::header::{HeaderMap, ETAG, IF_NONE_MATCH};
+use reqwest::StatusCode;
+use serde_json::Value;
+use tokio::sync::watch;
+use tokio::task::AbortHandle;
+use tokio::time::{sleep, timeout, Instant};
+
+use super::edge::{EdgeUrl, CONTEXT_HEADER};
+use super::{ConnectMode, Transport, TransportTarget};
+use crate::model::FeatureState;
+use crate::repository::{decode_features, FeatureRepository, Source, SourceContext};
+
+/// What a request came to.
+pub(crate) enum Fetched {
+    /// The features were applied. The server may have asked for another interval.
+    Features { server_interval: Option<Duration> },
+    /// Nothing has changed.
+    Unchanged,
+    /// The context changed meanwhile, so the answer was dropped.
+    Superseded,
+    /// The source will answer nothing more.
+    Stopped,
+}
+
+/// Makes one request, and gives what it brings to the repository.
+#[async_trait]
+pub(crate) trait Fetch: Send + Sync + 'static {
+    async fn fetch(&self, repository: &FeatureRepository, context: &SourceContext)
+        -> Result<Fetched, String>;
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Request {
+    /// Whatever the age of the features.
+    Forced,
+    /// Unless the source has sent the current context's features.
+    Context,
+    /// Unless the features are fresh.
+    IfStale,
+}
+
+struct Schedule {
+    interval: Duration,
+    /// Until then the features are fresh, or a failure is too recent to try again.
+    fresh_until: Option<Instant>,
+    stopped: bool,
+    closed: bool,
+    active_task: Option<AbortHandle>,
+}
+
+struct Poller {
+    repository: Arc<FeatureRepository>,
+    fetch: Box<dyn Fetch>,
+    passive: bool,
+    configured: Duration,
+    request_timeout: Option<Duration>,
+    schedule: Mutex<Schedule>,
+    /// Held while a request is made: there is one at a time.
+    in_flight: tokio::sync::Mutex<()>,
+    /// Changes when the transport is closed, which ends the requests made before.
+    closed: watch::Sender<bool>,
+}
+
+/// Polls with a [`Fetch`].
+pub(crate) struct PollingTransport(Arc<Poller>);
+
+impl PollingTransport {
+    pub(crate) fn new(target: &TransportTarget, fetch: impl Fetch) -> Self {
+        Self(Arc::new(Poller {
+            repository: target.repository.clone(),
+            fetch: Box::new(fetch),
+            passive: target.mode == ConnectMode::PassivePolling,
+            configured: target.poll_interval,
+            request_timeout: target.request_timeout,
+            schedule: Mutex::new(Schedule {
+                interval: target.poll_interval,
+                fresh_until: None,
+                stopped: false,
+                closed: false,
+                active_task: None,
+            }),
+            in_flight: tokio::sync::Mutex::default(),
+            closed: watch::Sender::new(false),
+        }))
+    }
+}
+
+impl Poller {
+    fn schedule(&self) -> MutexGuard<'_, Schedule> {
+        self.schedule.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn is_stale(&self) -> bool {
+        let schedule = self.schedule();
+        !schedule.stopped && schedule.fresh_until.is_none_or(|until| Instant::now() >= until)
+    }
+
+    async fn request(&self, kind: Request) {
+        let mut closed = self.closed.subscribe();
+        tokio::select! {
+            () = self.request_once(kind) => {}
+            _ = closed.changed() => {}
+        }
+    }
+
+    async fn request_once(&self, kind: Request) {
+        let _in_flight = self.in_flight.lock().await;
+        let status = self.repository.status();
+        let unneeded = match kind {
+            Request::Forced => false,
+            Request::Context => status.fetched,
+            Request::IfStale => !self.is_stale(),
+        };
+        if status.stopped() {
+            self.schedule().stopped = true;
+        }
+        if unneeded || self.schedule().stopped {
+            return;
+        }
+
+        let started = Instant::now();
+        let context = self.repository.context();
+        let mut status = self.repository.watch();
+        let fetch = async {
+            let fetch = self.fetch.fetch(&self.repository, &context);
+            match self.request_timeout {
+                Some(limit) => {
+                    timeout(limit, fetch).await.unwrap_or_else(|_| Err(format!("no answer within {limit:?}")))
+                }
+                None => fetch.await,
+            }
+        };
+        let result = tokio::select! {
+            result = fetch => result,
+            // the answer would be dropped, so the next context need not wait for it
+            _ = status.wait_for(|status| status.epoch != context.epoch) => Ok(Fetched::Superseded),
+        };
+
+        let mut schedule = self.schedule();
+        match result {
+            Ok(Fetched::Features { server_interval }) => {
+                if !self.configured.is_zero() {
+                    schedule.interval = server_interval.unwrap_or(self.configured);
+                }
+                schedule.fresh_until = Some(started + schedule.interval);
+            }
+            Ok(Fetched::Unchanged) => schedule.fresh_until = Some(started + schedule.interval),
+            Ok(Fetched::Superseded) => {}
+            Ok(Fetched::Stopped) => schedule.stopped = true,
+            Err(error) => {
+                log::warn!("could not fetch the features: {error}");
+                schedule.fresh_until = Some(Instant::now() + schedule.interval);
+            }
+        }
+    }
+
+    /// Each wait begins when the last poll ended, so a slow server is never polled faster than the interval.
+    async fn poll_actively(&self) {
+        loop {
+            self.request(Request::Forced).await;
+            let interval = {
+                let schedule = self.schedule();
+                if schedule.stopped || self.configured.is_zero() {
+                    return; // an interval of 0 is one poll
+                }
+                schedule.interval
+            };
+            sleep(interval).await;
+        }
+    }
+}
+
+#[async_trait]
+impl Transport for PollingTransport {
+    async fn start(&self) {
+        let poller = self.0.clone();
+        let mut schedule = self.0.schedule();
+        if schedule.closed {
+            return;
+        }
+        if poller.passive {
+            tokio::spawn(async move { poller.request(Request::Forced).await });
+        } else {
+            let task = tokio::spawn(async move { poller.poll_actively().await });
+            schedule.active_task = Some(task.abort_handle());
+        }
+    }
+
+    async fn context_changed(&self) {
+        let poller = self.0.clone();
+        // on a task of its own, so that it carries on if the caller stops waiting
+        let _ = tokio::spawn(async move { poller.request(Request::Context).await }).await;
+    }
+
+    async fn refresh_if_stale(&self) {
+        if self.0.passive && !self.0.configured.is_zero() && self.0.is_stale() {
+            let poller = self.0.clone();
+            let _ = tokio::spawn(async move { poller.request(Request::IfStale).await }).await;
+        }
+    }
+
+    fn close(&self) {
+        let mut schedule = self.0.schedule();
+        schedule.closed = true;
+        if let Some(task) = schedule.active_task.take() {
+            task.abort();
+        }
+        drop(schedule);
+        self.0.closed.send_replace(true);
+    }
+}
+
+impl Drop for PollingTransport {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// An ETag, and what it was given for.
+pub(crate) type StoredEtag = Mutex<Option<(u64, String)>>;
+
+/// The ETag held, if it was given for this epoch's context.
+pub(crate) fn etag_for(stored: &StoredEtag, epoch: u64) -> Option<String> {
+    let stored = stored.lock().unwrap_or_else(PoisonError::into_inner);
+    stored.as_ref().filter(|(given_for, _)| *given_for == epoch).map(|(_, etag)| etag.clone())
+}
+
+pub(crate) fn store_etag(stored: &StoredEtag, epoch: u64, etag: Option<String>) {
+    *stored.lock().unwrap_or_else(PoisonError::into_inner) = etag.map(|etag| (epoch, etag));
+}
+
+/// An error with its causes: reqwest's own message leaves out what went wrong.
+pub(crate) fn describe(error: &reqwest::Error) -> String {
+    let mut text = error.to_string();
+    let mut cause = std::error::Error::source(error);
+    while let Some(error) = cause {
+        text = format!("{text}: {error}");
+        cause = error.source();
+    }
+    text
+}
+
+/// Polls FeatureHub Edge.
+pub(crate) struct EdgeFetch {
+    client: reqwest::Client,
+    url: EdgeUrl,
+    api_key: String,
+    headers: HeaderMap,
+    min_server_interval: Duration,
+    etag: StoredEtag,
+}
+
+impl EdgeFetch {
+    pub(crate) fn new(target: &TransportTarget, host: &str, api_key: &str) -> Self {
+        Self {
+            client: target.http_client.clone(),
+            url: EdgeUrl::new(host),
+            api_key: api_key.to_owned(),
+            headers: target.headers.clone(),
+            min_server_interval: target.limits.min_server_interval,
+            etag: StoredEtag::default(),
+        }
+    }
+
+    /// The shortest interval the environments ask for, ignoring any below the minimum.
+    fn server_interval(&self, environments: &[Value]) -> Option<Duration> {
+        environments
+            .iter()
+            .filter_map(|environment| environment.get("pollInterval")?.as_f64())
+            .filter(|seconds| seconds.fract() == 0.0 && *seconds > 0.0)
+            .filter_map(|seconds| Duration::try_from_secs_f64(seconds).ok())
+            .filter(|interval| *interval >= self.min_server_interval)
+            .min()
+    }
+}
+
+/// Every environment's features. FeatureHub always sends a list of environments: anything else came from something
+/// in between, and is an error.
+fn features_of(environments: &[Value]) -> Result<Vec<FeatureState>, String> {
+    let mut features = Vec::new();
+    for environment in environments {
+        let environment = match environment {
+            Value::Null => continue,
+            Value::Object(environment) => environment,
+            _ => return Err("the response holds something other than environments".into()),
+        };
+        match environment.get("features") {
+            None | Some(Value::Null) => {}
+            Some(list) => {
+                features.extend(decode_features(list).ok_or("an environment's features are not a list")?);
+            }
+        }
+    }
+    Ok(features)
+}
+
+#[async_trait]
+impl Fetch for EdgeFetch {
+    async fn fetch(
+        &self,
+        repository: &FeatureRepository,
+        context: &SourceContext,
+    ) -> Result<Fetched, String> {
+        let mut request =
+            self.client.get(self.url.polling(&self.api_key, context)).headers(self.headers.clone());
+        if !context.header.is_empty() {
+            request = request.header(CONTEXT_HEADER, &context.header);
+        }
+        let etag = etag_for(&self.etag, context.epoch);
+        let conditional = etag.is_some();
+        if let Some(etag) = etag {
+            request = request.header(IF_NONE_MATCH, etag);
+        }
+        let response = request.send().await.map_err(|error| describe(&error))?;
+
+        let status = response.status();
+        match status.as_u16() {
+            200 | 236 => {}
+            304 if conditional => return Ok(Fetched::Unchanged),
+            400..=499 => {
+                log::error!("FeatureHub rejected the request for features ({status}): check the API key");
+                repository.connection_failed();
+                return Ok(Fetched::Stopped);
+            }
+            _ => return Err(format!("FeatureHub answered {status}")),
+        }
+
+        let etag = response.headers().get(ETAG).and_then(|etag| etag.to_str().ok()).map(Into::into);
+        let body = response.bytes().await.map_err(|error| describe(&error))?;
+        let body: Value = serde_json::from_slice(&body).map_err(|error| format!("invalid JSON: {error}"))?;
+        let environments = body.as_array().ok_or("the response is not a list of environments")?;
+        let features = features_of(environments)?;
+        if !repository.set_features_at(Some(context.epoch), features, Source::FeatureHub) {
+            return Ok(Fetched::Superseded);
+        }
+        store_etag(&self.etag, context.epoch, etag);
+        if status == StatusCode::from_u16(236).unwrap_or_default() {
+            repository.mark_environment_stale();
+            return Ok(Fetched::Stopped);
+        }
+        Ok(Fetched::Features { server_interval: self.server_interval(environments) })
+    }
+}

@@ -1,0 +1,32 @@
+[package]
+name = "featurehub-openfeature"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "The FeatureHub OpenFeature provider for Rust: streaming or polling feature flags with local rollout strategy evaluation"
+license = "MIT"
+repository = "https://github.com/featurehub-io/featurehub-rust-sdk"
+homepage = "https://featurehub.io"
+readme = "README.md"
+keywords = ["feature-flags", "openfeature", "featurehub"]
+categories = ["config", "asynchronous"]
+exclude = ["tests/fixtures", ".github"]
+
+[dependencies]
+async-trait = "0.1"
+futures-util = { version = "0.3", default-features = false }
+log = "0.4"
+open-feature = "0.3"
+regress = { version = "0.12", features = ["utf16"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "http2"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_yaml_ng = "0.10"
+sha2 = "0.11"
+time = { version = "0.3", features = ["parsing"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+
+[dev-dependencies]
+axum = "0.8"
+env_logger = "0.11"
+tokio = { version = "1", features = ["full"] }

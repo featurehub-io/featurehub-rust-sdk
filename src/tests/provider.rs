@@ -1,0 +1,672 @@
+//! The provider: through OpenFeature's client, one context at a time, stores, custom transports and tracking.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use open_feature::provider::{FeatureProvider, ProviderStatus};
+use open_feature::{
+    EvaluationContext, EvaluationErrorCode, EvaluationReason, OpenFeature, StructValue, Value as OfValue,
+};
+use serde_json::{json, Value};
+
+use super::server::*;
+use crate::provider::{FeatureHubProvider, ProviderEvent};
+use crate::store::{FeatureStore, StoreTarget};
+use crate::transport::{Transport, TransportTarget};
+use crate::*;
+
+fn user(name: &str) -> EvaluationContext {
+    EvaluationContext::default().with_targeting_key(name)
+}
+
+fn error_code<T: std::fmt::Debug>(result: open_feature::EvaluationResult<T>) -> EvaluationErrorCode {
+    result.unwrap_err().code
+}
+
+async fn initialised(builder: FeatureHubProviderBuilder) -> FeatureHubProvider {
+    let mut provider = builder.build().unwrap();
+    provider.initialize(&EvaluationContext::default()).await;
+    provider
+}
+
+async fn read(provider: &FeatureHubProvider, name: &str) -> Result<String, EvaluationErrorCode> {
+    read_as(provider, &user(name)).await
+}
+
+async fn read_as(
+    provider: &FeatureHubProvider,
+    context: &EvaluationContext,
+) -> Result<String, EvaluationErrorCode> {
+    let details = provider.resolve_string_value("dish", context).await;
+    details.map(|details| details.value).map_err(|error| error.code)
+}
+
+fn once(server: &Server, key: &str) -> FeatureHubProviderBuilder {
+    edge(server, key).poll_interval(Duration::ZERO)
+}
+
+/// Edge evaluating "dish" for whoever asks.
+fn evaluated(asked: &Asked) -> Answer {
+    let who = asked.header("x-featurehub").unwrap_or("userkey=nobody").replace("userkey=", "");
+    Answer::features(json!([string("dish", 1, &format!("for {who}"))]))
+}
+
+#[tokio::test]
+async fn resolves_through_openfeatures_client() {
+    let features = json!([
+        {"id": "1", "key": "keep-silent", "version": 3, "type": "BOOLEAN", "value": false, "l": true, "strategies": [
+            {"id": "sirilak", "value": true, "attributes": [
+                {"conditional": "EQUALS", "fieldName": "city", "values": ["ขอนแก่น"], "type": "STRING"}]}]},
+        {"id": "2", "key": "price", "version": 1, "type": "NUMBER", "value": 42},
+        {"id": "3", "key": "shop", "version": 1, "type": "JSON", "value": "{\"name\":\"omu&co\"}"},
+        {"id": "4", "key": "unset", "version": 1, "type": "STRING"},
+    ]);
+    let server = Server::start(move |_| Answer::features(features.clone())).await;
+    let provider = once(&server, CLIENT_KEY).build().unwrap();
+    let mut api = OpenFeature::default();
+    api.set_provider(provider.clone()).await;
+    let client = api.create_client();
+
+    let ling = user("หลิงหลิง").with_custom_field("city", "ขอนแก่น");
+    let details = client.get_bool_details("keep-silent", Some(&ling), None).await.unwrap();
+    assert!(details.value);
+    assert_eq!(details.reason, Some(EvaluationReason::TargetingMatch));
+    assert_eq!(details.variant.as_deref(), Some("sirilak"));
+    assert!(!client.get_bool_value("keep-silent", Some(&user("鄺玲玲")), None).await.unwrap());
+    assert_eq!(client.get_int_value("price", None, None).await, Ok(42));
+    assert_eq!(client.get_float_value("price", None, None).await, Ok(42.0));
+    assert_eq!(
+        client.get_string_value("unset", None, None).await.unwrap_or("always wonder".into()),
+        "always wonder"
+    );
+    let disabled = EvaluationErrorCode::General(DISABLED.into());
+    assert_eq!(error_code(client.get_string_value("unset", None, None).await), disabled);
+    assert_eq!(
+        error_code(client.get_bool_value("fiona", None, None).await),
+        EvaluationErrorCode::FlagNotFound
+    );
+    let nested = EvaluationContext::default()
+        .with_custom_field("shop", open_feature::EvaluationContextFieldValue::Struct(Arc::new(4)));
+    assert_eq!(
+        error_code(client.get_int_value("price", Some(&nested), None).await),
+        EvaluationErrorCode::InvalidContext
+    );
+    assert_eq!(FeatureProvider::status(&provider), ProviderStatus::Ready);
+
+    provider.close();
+    assert_eq!(
+        error_code(client.get_int_value("price", None, None).await),
+        EvaluationErrorCode::ProviderNotReady
+    );
+}
+
+#[tokio::test]
+async fn initialisation_ends_in_time_whatever_the_server_does() {
+    let server = Server::start(|_| Answer::never()).await;
+    let provider = once(&server, CLIENT_KEY).wait_for_ready(millis(150)).build().unwrap();
+    let mut events = provider.events();
+    let started = Instant::now();
+    provider.clone().initialize(&EvaluationContext::default()).await;
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(matches!(events.recv().await, Ok(ProviderEvent::Error { fatal: false, .. })));
+    assert_eq!(read(&provider, "ling").await, Err(EvaluationErrorCode::ProviderNotReady));
+    assert_eq!(FeatureProvider::status(&provider), ProviderStatus::Error);
+
+    let server = Server::start(|_| Answer::status(401)).await;
+    let provider = initialised(once(&server, CLIENT_KEY)).await;
+    assert_eq!(read(&provider, "ling").await, Err(EvaluationErrorCode::General(PROVIDER_FATAL.into())));
+}
+
+#[tokio::test]
+async fn a_passive_refresh_is_waited_for_only_so_long() {
+    let server =
+        Server::start(|asked| if asked.number == 1 { evaluated(asked) } else { Answer::never() }).await;
+    let builder = edge(&server, CLIENT_KEY).mode(ConnectMode::PassivePolling).poll_interval(millis(20));
+    let provider = initialised(builder.wait_for_ready(millis(200))).await;
+    tokio::time::sleep(millis(40)).await;
+    let started = Instant::now();
+    assert_eq!(read(&provider, "ling").await, Ok("for nobody".into()));
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn a_late_start_still_becomes_ready() {
+    let server = Server::start(|asked| evaluated(asked).after(millis(200))).await;
+    let provider = once(&server, CLIENT_KEY).wait_for_ready(millis(50)).build().unwrap();
+    let mut events = provider.events();
+    provider.clone().initialize(&EvaluationContext::default()).await;
+    assert!(matches!(events.recv().await, Ok(ProviderEvent::Error { fatal: false, .. })));
+    assert_eq!(events.recv().await, Ok(ProviderEvent::Ready));
+    assert_eq!(FeatureProvider::status(&provider), ProviderStatus::Ready);
+}
+
+#[tokio::test]
+async fn an_unknown_type_or_conditional_keeps_the_feature_and_its_other_strategies() {
+    let odd = |id: &str, attribute: Value| json!({"id": id, "value": id, "attributes": [attribute]});
+    let features = json!([{"id": "1", "key": "dish", "version": 1, "type": "STRING", "value": "plain", "strategies": [
+        odd("type", json!({"fieldName": "country", "type": "COLOUR", "conditional": "NOT_EQUALS", "values": ["tofu"]})),
+        odd("conditional", json!({"fieldName": "country", "type": "STRING", "conditional": "SOUNDS_LIKE", "values": ["thailand"]})),
+        odd("no type", json!({"fieldName": "country", "conditional": "EQUALS", "values": ["thailand"]})),
+        odd("not text", json!({"fieldName": "country", "type": 5, "conditional": ["EQUALS"], "values": ["thailand"]})),
+        odd("isaan", json!({"fieldName": "country", "type": "STRING", "conditional": "EQUALS", "values": ["thailand"]})),
+    ]}]);
+    let server = Server::start(move |_| Answer::features(features.clone())).await;
+    let provider = initialised(once(&server, CLIENT_KEY)).await;
+    let ling = user("ling").with_custom_field("country", "thailand");
+    assert_eq!(read_as(&provider, &ling).await, Ok("isaan".into()));
+    assert_eq!(read(&provider, "orm").await, Ok("plain".into()));
+}
+
+// --- one context at a time ---
+
+#[tokio::test]
+async fn each_context_gets_its_own_values() {
+    let server = Server::start(|asked| {
+        if asked.path.starts_with("/features/") {
+            let who = asked.header("x-featurehub").unwrap_or("userkey=nobody").replace("userkey=", "");
+            let features = json!([string("dish", 1, &format!("for {who}"))]);
+            Answer::events(vec![(millis(20), event("features", Some("7"), &features))], true)
+        } else {
+            evaluated(asked).after(millis(20)).header("etag", "\"same\"")
+        }
+    })
+    .await;
+    for builder in [
+        edge(&server, SERVER_KEY),
+        once(&server, SERVER_KEY),
+        edge(&server, SERVER_KEY).poll_interval(millis(30)),
+        edge(&server, SERVER_KEY).mode(ConnectMode::PassivePolling).poll_interval(millis(30)),
+    ] {
+        let provider = initialised(builder).await;
+        let reads = (0..12).map(|n| {
+            let provider = provider.clone();
+            tokio::spawn(async move {
+                let who = ["ling", "orm", "fiona"][n % 3];
+                assert_eq!(read(&provider, who).await, Ok(format!("for {who}")));
+            })
+        });
+        for read in reads.collect::<Vec<_>>() {
+            read.await.unwrap();
+        }
+        assert_eq!(provider.repository().readiness(), Readiness::Ready);
+        provider.close();
+    }
+    for asked in server.asked() {
+        let sha = asked.header("x-featurehub").map_or("0".to_owned(), crate::js::sha256_hex);
+        assert!(asked.query.ends_with(&format!("contextSha={sha}&sdk_version=2")), "{asked:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_new_context_sends_nothing_that_belongs_to_the_last() {
+    let server = Server::start(|asked| match asked.number {
+        3 => Answer::status(500),
+        _ => evaluated(asked).header("etag", "\"e\""),
+    })
+    .await;
+    let provider = initialised(once(&server, SERVER_KEY).wait_for_ready(millis(300))).await;
+    assert_eq!(read(&provider, "ling").await, Ok("for ling".into()));
+    assert_eq!(read(&provider, "orm").await, Err(EvaluationErrorCode::ProviderNotReady));
+    assert_eq!(read(&provider, "ling").await, Ok("for ling".into()));
+    assert!(server.asked().iter().all(|asked| asked.header("if-none-match").is_none()));
+    assert_eq!(server.count(), 4);
+
+    let server = Server::start(|asked| {
+        let features = json!([string("dish", 1, asked.header("x-featurehub").unwrap_or("none"))]);
+        Answer::events(vec![(Duration::ZERO, event("features", Some("7"), &features))], true)
+    })
+    .await;
+    let provider = initialised(edge(&server, SERVER_KEY)).await;
+    assert_eq!(read(&provider, "ling").await, Ok("userkey=ling".into()));
+    assert!(server.asked().iter().all(|asked| asked.header("last-event-id").is_none()));
+}
+
+#[tokio::test]
+async fn a_context_whose_features_are_late_is_waited_for_again_and_asked_for_once() {
+    let server = Server::start(|asked| match asked.number {
+        2 => evaluated(asked).after(millis(500)),
+        _ => evaluated(asked),
+    })
+    .await;
+    let provider = initialised(once(&server, SERVER_KEY).wait_for_ready(millis(300))).await;
+    let mut events = provider.events();
+    assert_eq!(read(&provider, "orm").await, Err(EvaluationErrorCode::ProviderNotReady));
+    assert_eq!(provider.repository().readiness(), Readiness::Stale);
+    assert_eq!(read(&provider, "orm").await, Ok("for orm".into()));
+    assert_eq!(server.count(), 2);
+    assert!(events.try_recv().is_err(), "a change of context is not a provider event");
+}
+
+#[tokio::test]
+async fn a_context_is_only_asked_for_again_by_the_application() {
+    let server =
+        Server::start(|asked| if asked.number == 2 { Answer::status(500) } else { evaluated(asked) }).await;
+    let provider = initialised(once(&server, SERVER_KEY).wait_for_ready(millis(150))).await;
+    for _ in 0..2 {
+        assert_eq!(read(&provider, "orm").await, Err(EvaluationErrorCode::ProviderNotReady));
+    }
+    assert_eq!(server.count(), 2);
+    provider.set_context(&user("orm")).await.unwrap();
+    provider.set_context(&user("orm")).await.unwrap();
+    assert_eq!(read(&provider, "orm").await, Ok("for orm".into()));
+    assert_eq!(server.count(), 3);
+}
+
+#[tokio::test]
+async fn asking_for_a_context_twice_waits_for_the_one_request() {
+    let server =
+        Server::start(|asked| evaluated(asked).after(millis(if asked.number == 2 { 150 } else { 0 }))).await;
+    let provider = initialised(once(&server, SERVER_KEY)).await;
+    let ask = || async {
+        provider.set_context(&user("orm")).await.unwrap();
+        provider.repository().feature("dish").unwrap().value.clone()
+    };
+    let second = async {
+        tokio::time::sleep(millis(50)).await;
+        ask().await
+    };
+    assert_eq!(tokio::join!(ask(), second), (json!("for orm"), json!("for orm")));
+    assert_eq!(server.count(), 2);
+}
+
+#[tokio::test]
+async fn the_first_context_can_be_asked_for_again_when_only_a_store_has_answered() {
+    let server =
+        Server::start(|asked| if asked.number == 1 { Answer::status(500) } else { evaluated(asked) }).await;
+    let shelf = Shelf { value: "char-siu", closed: Arc::default() };
+    let provider = initialised(once(&server, SERVER_KEY).store(shelf)).await;
+    server.wait_for(1).await;
+    assert_eq!(read_as(&provider, &EvaluationContext::default()).await, Ok("char-siu".into()));
+    assert_eq!(server.count(), 1);
+    for _ in 0..2 {
+        provider.set_context(&EvaluationContext::default()).await.unwrap();
+        assert_eq!(read_as(&provider, &EvaluationContext::default()).await, Ok("for nobody".into()));
+    }
+    assert_eq!(server.count(), 2);
+}
+
+#[tokio::test]
+async fn a_stores_features_are_not_taken_for_a_new_contexts() {
+    let server = Server::start(|asked| match asked.number {
+        1 => evaluated(asked),
+        2 => evaluated(asked).after(millis(300)),
+        _ => Answer::status(403),
+    })
+    .await;
+    let provider = initialised(once(&server, SERVER_KEY)).await;
+    let shared = |value: &str| {
+        let feature = FeatureState::new("id-dish", "dish", 9, FeatureType::String).with_value(value);
+        provider.repository().set_features(vec![feature], Source::Store("shelf"));
+    };
+    let store = async {
+        tokio::time::sleep(millis(100)).await;
+        shared("somebody else's");
+    };
+    // FeatureHub's own set is what ends the change: here its features are older than the store's
+    let started = Instant::now();
+    let (_, ()) = tokio::join!(read(&provider, "orm"), store);
+    assert!(started.elapsed() >= millis(290));
+
+    // nor once the connection has stopped, with the context changed since
+    assert_eq!(read(&provider, "fiona").await, Err(EvaluationErrorCode::ProviderNotReady));
+    shared("nobody's");
+    assert_eq!(read(&provider, "fiona").await, Err(EvaluationErrorCode::ProviderNotReady));
+}
+
+#[tokio::test]
+async fn once_stopped_only_the_held_context_resolves() {
+    let server = Server::start(|asked| match asked.number {
+        1 | 2 => evaluated(asked),
+        _ => Answer::status(403),
+    })
+    .await;
+    let provider = initialised(once(&server, SERVER_KEY)).await;
+    let mut events = provider.events();
+    assert_eq!(read(&provider, "ling").await, Ok("for ling".into()));
+    for _ in 0..2 {
+        assert_eq!(read(&provider, "orm").await, Err(EvaluationErrorCode::ProviderNotReady));
+        assert_eq!(read(&provider, "ling").await, Ok("for ling".into()));
+    }
+    assert_eq!(server.count(), 3);
+    assert_eq!(events.try_recv(), Ok(ProviderEvent::Stale));
+    assert!(events.try_recv().is_err());
+    assert_eq!(FeatureProvider::status(&provider), ProviderStatus::STALE);
+}
+
+#[tokio::test]
+async fn the_context_it_is_initialised_with_is_the_first() {
+    let server = Server::start(evaluated).await;
+    let mut provider = once(&server, SERVER_KEY).build().unwrap();
+    provider.initialize(&user("ormkorn")).await;
+    assert_eq!(read(&provider, "ormkorn").await, Ok("for ormkorn".into()));
+    assert_eq!(server.count(), 1);
+}
+
+// --- the repository ---
+
+fn feature(id: &str, version: i64, value: &str) -> FeatureState {
+    FeatureState::new(id, "ling-orm", version, FeatureType::String).with_value(value)
+}
+
+#[test]
+fn a_feature_made_again_replaces_the_old_one() {
+    let repository = Arc::new(FeatureRepository::new());
+    let value = || repository.feature("ling-orm").unwrap().value.clone();
+    repository.set_features(vec![feature("1", 7, "old")], Source::FeatureHub);
+    repository.set_features(vec![feature("1", 6, "older")], Source::FeatureHub);
+    repository.set_feature(feature("2", 1, "new"), Source::FeatureHub);
+    repository.set_features(vec![feature("2", 1, "new")], Source::Store("juad"));
+    assert_eq!(value(), "old");
+    repository.set_features(vec![feature("2", 1, "new")], Source::FeatureHub);
+    assert_eq!(value(), "new");
+
+    let changes = Arc::new(AtomicUsize::new(0));
+    let counted = changes.clone();
+    let _subscription = repository.subscribe(move |event| {
+        if matches!(event, RepositoryEvent::FeaturesChanged { .. }) {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    for _ in 0..2 {
+        repository.set_features(vec![feature("3", 5, "five"), feature("4", 2, "two")], Source::FeatureHub);
+        assert_eq!(value(), "five");
+    }
+    assert_eq!(changes.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn listeners_hear_everything_once_and_in_order() {
+    let repository = Arc::new(FeatureRepository::new());
+    let heard: Arc<Mutex<Vec<String>>> = Arc::default();
+    let listen = |name: &'static str| {
+        let (heard, repository) = (heard.clone(), Arc::downgrade(&repository));
+        move |event: &RepositoryEvent| {
+            let readiness = repository.upgrade().unwrap().readiness();
+            let text = match event {
+                RepositoryEvent::Readiness(readiness) => format!("{readiness:?}"),
+                RepositoryEvent::ConnectionFailed => format!("failed while {readiness:?}"),
+                RepositoryEvent::EnvironmentStale => format!("stale while {readiness:?}"),
+                RepositoryEvent::FeaturesChanged { changed, .. } => format!("changed {}", changed.join(",")),
+                _ => return,
+            };
+            heard.lock().unwrap().push(format!("{name}: {text}"));
+        }
+    };
+    let take = || std::mem::take(&mut *heard.lock().unwrap());
+
+    let _panics = repository.subscribe(|_| panic!("a listener's own fault"));
+    let first = repository.subscribe(listen("ling"));
+    for _ in 0..2 {
+        repository.set_features(vec![feature("1", 1, "a")], Source::FeatureHub);
+    }
+    assert_eq!(take(), ["ling: Ready"]);
+    for invalid in ["\"tofu\"", "{}", "4", "[", ""] {
+        assert!(repository.apply_event("features", invalid));
+    }
+    assert_eq!((take().len(), repository.features().len()), (0, 1));
+    repository.set_feature(feature("1", 2, "b"), Source::FeatureHub);
+    repository.delete_feature(Some("other"), Some("ling-orm"), Source::FeatureHub);
+    repository.delete_feature(None, Some("ling-orm"), Source::FeatureHub);
+    assert_eq!(take(), ["ling: changed ling-orm", "ling: changed ling-orm"]);
+    for _ in 0..2 {
+        assert!(!repository.apply_event("config", "{\"edge.stale\":null}"));
+        assert!(!repository.apply_event("failure", ""));
+    }
+    assert_eq!(take(), ["ling: Stale", "ling: stale while Stale", "ling: failed while Stale"]);
+    drop(first);
+    let _late = repository.subscribe(listen("orm"));
+    assert_eq!(take(), ["orm: failed while Stale", "orm: stale while Stale"]);
+    repository.set_features(vec![feature("1", 3, "c")], Source::Store("juad"));
+    assert_eq!(take(), ["orm: changed ling-orm"]);
+    assert_eq!(repository.readiness(), Readiness::Stale);
+}
+
+// --- extending it ---
+
+struct Shelf {
+    value: &'static str,
+    closed: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl FeatureStore for Shelf {
+    async fn attach(&self, target: StoreTarget) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        assert!(target.environment_id().starts_with("ling"));
+        let feature = FeatureState::new("shelf", "dish", 0, FeatureType::String).with_value(self.value);
+        target.repository.set_features(vec![feature], Source::Store("shelf"));
+        Err("and yet it moves".into())
+    }
+
+    fn close(&self) {
+        self.closed.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn stores_give_features_until_featurehub_does() {
+    let server = Server::start(|asked| evaluated(asked).after(millis(200))).await;
+    let closed = Arc::new(AtomicUsize::new(0));
+    let provider =
+        initialised(once(&server, CLIENT_KEY).store(Shelf { value: "char-siu", closed: closed.clone() }))
+            .await;
+    assert_eq!(read(&provider, "ling").await, Ok("char-siu".into()));
+    let mut events = provider.events();
+    assert_eq!(
+        events.recv().await,
+        Ok(ProviderEvent::ConfigurationChanged { flags_changed: vec!["dish".into()] })
+    );
+    assert_eq!(read(&provider, "ling").await, Ok("for nobody".into()));
+    assert_eq!(closed.load(Ordering::SeqCst), 0);
+    drop(provider);
+    assert_eq!(closed.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn yaml_flags_are_picked_up_as_they_are_edited() {
+    let file = std::env::temp_dir().join(format!("featurehub-rust-{}.yaml", std::process::id()));
+    std::fs::write(&file, "flagValues:\n  dish: mango\n  open: 'True'\n").unwrap();
+    let provider = initialised(
+        builder()
+            .store(LocalYamlStore::with_file(&file))
+            .interceptor(LocalYamlInterceptor::with_file(&file).watch_for_changes()),
+    )
+    .await;
+    assert_eq!(read(&provider, "ling").await, Ok("mango".into()));
+    assert!(provider.resolve_bool_value("open", &user("ling")).await.unwrap().value);
+    std::fs::write(&file, "flagValues:\n  dish: durian ice cream\n  added: 1\n").unwrap();
+    tokio::time::sleep(millis(550)).await;
+    assert_eq!(read(&provider, "ling").await, Ok("durian ice cream".into()));
+    let added = provider.resolve_int_value("added", &user("ling")).await;
+    assert_eq!(error_code(added), EvaluationErrorCode::FlagNotFound);
+    std::fs::remove_file(&file).unwrap();
+}
+
+#[tokio::test]
+async fn interceptors_override_values_but_make_no_flags() {
+    let features = json!([
+        {"id": "1", "key": "dish", "version": 1, "type": "STRING", "value": "plain", "l": true},
+        {"id": "2", "key": "price", "version": 1, "type": "NUMBER", "value": 1},
+    ]);
+    let server = Server::start(move |_| Answer::features(features.clone())).await;
+    let provider = initialised(
+        once(&server, CLIENT_KEY)
+            .interceptor_respecting_locks(|feature: &FeatureState| {
+                (feature.key == "dish").then(|| json!("locked out"))
+            })
+            .interceptor(|feature: &FeatureState| match feature.key.as_str() {
+                "price" => Some(json!("7")),
+                "boom" => panic!("the application's own fault"),
+                _ => None,
+            }),
+    )
+    .await;
+    assert_eq!(read(&provider, "ling").await, Ok("plain".into()));
+    let price = provider.resolve_int_value("price", &user("ling")).await.unwrap();
+    assert_eq!((price.value, price.reason), (7, Some(EvaluationReason::Static)));
+    let missing = provider.resolve_string_value("boom", &user("ling")).await;
+    assert_eq!(error_code(missing), EvaluationErrorCode::FlagNotFound);
+}
+
+/// Pushes the features for whichever context there is.
+struct Pusher(TransportTarget);
+
+#[async_trait]
+impl Transport for Pusher {
+    async fn start(&self) {
+        self.context_changed().await;
+    }
+
+    async fn context_changed(&self) {
+        let who = self
+            .0
+            .repository
+            .context_attributes()
+            .get("userkey")
+            .map_or("nobody".into(), |key| key.join(","));
+        self.0.repository.set_features(vec![feature("1", 1, &who)], Source::FeatureHub);
+    }
+
+    fn close(&self) {}
+}
+
+#[tokio::test]
+async fn a_custom_transport_fills_the_repository() {
+    let provider = initialised(builder().transport(Pusher).send_context(true)).await;
+    for who in ["ling", "orm"] {
+        assert_eq!(provider.resolve_string_value("ling-orm", &user(who)).await.unwrap().value, who);
+    }
+    let mut events = provider.events();
+    let pushed = json!({"id": "1", "key": "ling-orm", "version": 2, "type": "STRING", "value": "pushed"});
+    assert!(provider.repository().apply_event("feature", &pushed.to_string()));
+    assert!(provider.repository().apply_event("bye", ""));
+    assert_eq!(
+        events.recv().await,
+        Ok(ProviderEvent::ConfigurationChanged { flags_changed: vec!["ling-orm".into()] })
+    );
+    assert_eq!(provider.resolve_string_value("ling-orm", &user("orm")).await.unwrap().value, "pushed");
+    assert_eq!(provider.repository().readiness(), Readiness::Ready);
+}
+
+// --- tracking ---
+
+struct Recorder(Arc<Mutex<Vec<UsageEvent>>>);
+
+impl UsagePlugin for Recorder {
+    fn record(&self, event: &UsageEvent) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.0.lock().unwrap().push(event.clone());
+        Err("the analytics tool is down".into())
+    }
+}
+
+#[tokio::test]
+async fn tracked_events_reach_the_usage_plugins_and_change_nothing() {
+    let server = Server::start(evaluated).await;
+    let events: Arc<Mutex<Vec<UsageEvent>>> = Arc::default();
+    let mut provider = once(&server, SERVER_KEY)
+        .usage_plugin(Recorder(events.clone()))
+        .usage_plugin(Recorder(events.clone()))
+        .build()
+        .unwrap();
+    let none = StructValue::default();
+    provider.track("too early", &user("ling"), &none);
+    provider.initialize(&user("chago")).await;
+
+    let details = StructValue::default()
+        .with_field("value", OfValue::Float(99.95))
+        .with_field("currency", OfValue::String("NZD".into()));
+    provider.track(
+        "checkout-complete",
+        &user("lingling").with_custom_field("plan", "always wonder"),
+        &details,
+    );
+    let session =
+        EvaluationContext::default().with_custom_field("session", "s1").with_custom_field("Country", "NZ");
+    provider.track("todo-add", &session, &none);
+    let nested = open_feature::EvaluationContextFieldValue::Struct(Arc::new(1));
+    provider.track("kwong-pastry", &user("orm").with_custom_field("shop", nested), &none);
+    assert_eq!(read(&provider, "chago").await, Ok("for chago".into()));
+    provider.close();
+    provider.track("too late", &user("ling"), &none);
+
+    assert_eq!(server.count(), 1);
+    let events = events.lock().unwrap();
+    assert_eq!(events.len(), 4);
+    let fields = |event: &UsageEvent| {
+        (
+            event.name.clone(),
+            event.user_key.clone().unwrap(),
+            Value::Object(event.context_attributes.clone()),
+            Value::Object(event.additional_params.clone()),
+        )
+    };
+    assert_eq!(
+        fields(&events[0]),
+        (
+            "checkout-complete".into(),
+            "lingling".into(),
+            json!({"plan": "always wonder"}),
+            json!({"value": 99.95, "currency": "NZD"})
+        )
+    );
+    assert_eq!(events[0], events[1]);
+    assert_eq!(
+        fields(&events[2]),
+        ("todo-add".into(), "s1".into(), json!({"session": "s1", "country": "NZ"}), json!({}))
+    );
+}
+
+// --- updates ---
+
+#[tokio::test]
+async fn updates_are_put_to_edge_once_each() {
+    let server = Server::start(|asked| {
+        let status = asked.path.rsplit('/').next().unwrap().parse().unwrap();
+        Answer::status(status).header("retry-after", "30")
+    })
+    .await;
+    let updater = FeatureUpdater::new(&server.url, CLIENT_KEY).unwrap();
+    let updater = updater.with_headers(&[("x-shop".into(), "omu&co".into())]).unwrap();
+    let wait = Some(Duration::from_secs(30));
+    let value = |value: Value| FeatureUpdate::value(value);
+    for (status, update, body, outcome) in [
+        (
+            "200",
+            value(json!(true)).with_lock(false),
+            json!({"value": true, "lock": false}),
+            UpdateOutcome::Applied,
+        ),
+        ("201", FeatureUpdate::lock(), json!({"lock": true}), UpdateOutcome::Applied),
+        (
+            "202",
+            FeatureUpdate::unlock().and_value(1),
+            json!({"lock": false, "value": 1}),
+            UpdateOutcome::Unchanged,
+        ),
+        ("400", value(json!({"a": [1]})), json!({"value": "{\"a\":[1]}"}), UpdateOutcome::Invalid),
+        ("403", value(json!("ormkorn")), json!({"value": "ormkorn"}), UpdateOutcome::Forbidden),
+        ("404", FeatureUpdate::clear(), json!({"updateValue": true}), UpdateOutcome::NotFound),
+        ("412", value(json!(1.5)), json!({"value": 1.5}), UpdateOutcome::NotPossible),
+        ("503", value(json!(1)), json!({"value": 1}), UpdateOutcome::Unavailable { retry_after: wait }),
+    ] {
+        let result = updater.update(status, &update).await;
+        assert_eq!((result.outcome.clone(), result.status), (outcome, status.parse().ok()));
+        assert_eq!(result.is_success(), status.starts_with('2'));
+        let asked = server.asked().pop().unwrap();
+        assert_eq!(
+            (asked.method.as_str(), asked.path.clone()),
+            ("PUT", format!("/features/{CLIENT_KEY}/{status}"))
+        );
+        assert_eq!(asked.query, "");
+        assert_eq!(asked.header("content-type"), Some("application/json"));
+        assert_eq!(asked.header("x-shop"), Some("omu&co"));
+        assert_eq!(serde_json::from_str::<Value>(&asked.body).unwrap(), body);
+    }
+    let failed = updater.update("500", &value(json!(1))).await;
+    assert!(matches!((failed.outcome, failed.status), (UpdateOutcome::Failed(_), Some(500))));
+    assert_eq!(server.count(), 9);
+    let nowhere =
+        FeatureUpdater::new("http://127.0.0.1:1", CLIENT_KEY).unwrap().update("tofu", &value(json!(1))).await;
+    assert!(matches!((nowhere.outcome, nowhere.status), (UpdateOutcome::Failed(_), None)));
+}
