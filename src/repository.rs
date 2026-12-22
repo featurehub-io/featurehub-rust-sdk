@@ -45,8 +45,8 @@ pub enum RepositoryEvent {
     FeaturesChanged {
         /// The keys of every feature that changed.
         changed: Vec<String>,
-        /// Those that were added or removed, or whose version changed: not only evaluated for another context.
-        reversioned: Vec<String>,
+        /// Those of them that changed in FeatureHub, rather than only being evaluated for another context.
+        updated: Vec<String>,
     },
     /// A full set arrived, whether or not it changed anything.
     FeaturesReceived(Vec<Arc<FeatureState>>, Source),
@@ -373,7 +373,7 @@ impl FeatureRepository {
 
         let mut events = vec![RepositoryEvent::FeaturesReceived(features, source)];
         if state.status.has_features {
-            events.extend(changes(&held, &set));
+            events.extend(changes(&held, &set, state.status.awaiting_context));
         }
         state.features = Arc::new(set);
         state.status.has_features = true;
@@ -406,7 +406,7 @@ impl FeatureRepository {
             let before = state.features.clone();
             let mut set = (*before).clone();
             set.insert(feature.key.clone(), feature);
-            events.extend(changes(&before, &set));
+            events.extend(changes(&before, &set, state.status.awaiting_context));
             state.features = Arc::new(set);
         }
         self.publish(state, events);
@@ -435,14 +435,15 @@ impl FeatureRepository {
             source,
         }];
         let before = state.features.clone();
+        // another feature may have been made with the key since, so an id is compared if there are two
         let deleted = before.values().find(|feature| match id {
-            Some(id) => feature.id == id,
-            None => key == Some(feature.key.as_str()),
+            Some(id) if !feature.id.is_empty() => feature.id == id,
+            _ => key == Some(feature.key.as_str()),
         });
         if let Some(deleted) = deleted {
             let mut set = (*before).clone();
             set.remove(&deleted.key);
-            events.extend(changes(&before, &set));
+            events.extend(changes(&before, &set, state.status.awaiting_context));
             state.features = Arc::new(set);
         }
         self.publish(state, events);
@@ -532,31 +533,34 @@ fn set_readiness(status: &mut Status, readiness: Readiness) -> Option<Repository
         .then_some(RepositoryEvent::Readiness(readiness))
 }
 
+/// What differs. With `new_context`, the features are the first for another context, so their values are expected to
+/// differ, and only a different version or feature is an update.
 fn changes(
     before: &HashMap<String, Arc<FeatureState>>,
     after: &HashMap<String, Arc<FeatureState>>,
+    new_context: bool,
 ) -> Option<RepositoryEvent> {
     let mut changed = Vec::new();
-    let mut reversioned = Vec::new();
+    let mut updated = Vec::new();
     for (key, feature) in after {
         match before.get(key) {
             Some(held) if Arc::ptr_eq(held, feature) => {}
-            Some(held) if held.version == feature.version && held.id == feature.id => {
+            Some(held) if new_context && held.version == feature.version && held.id == feature.id => {
                 changed.push(key.clone());
             }
             _ => {
                 changed.push(key.clone());
-                reversioned.push(key.clone());
+                updated.push(key.clone());
             }
         }
     }
     for key in before.keys().filter(|key| !after.contains_key(*key)) {
         changed.push(key.clone());
-        reversioned.push(key.clone());
+        updated.push(key.clone());
     }
     changed.sort();
-    reversioned.sort();
-    (!changed.is_empty()).then_some(RepositoryEvent::FeaturesChanged { changed, reversioned })
+    updated.sort();
+    (!changed.is_empty()).then_some(RepositoryEvent::FeaturesChanged { changed, updated })
 }
 
 /// The features of a JSON list, without the entries that are not features. `None` if it is not a list.

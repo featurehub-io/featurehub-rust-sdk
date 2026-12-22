@@ -271,6 +271,126 @@ async fn asking_for_a_context_twice_waits_for_the_one_request() {
     assert_eq!(server.count(), 2);
 }
 
+/// Holds nothing, and counts how often it is closed.
+struct EmptyShelf(Arc<AtomicUsize>);
+
+#[async_trait]
+impl FeatureStore for EmptyShelf {
+    async fn attach(&self, _: StoreTarget) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        Ok(())
+    }
+
+    fn close(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn a_provider_that_was_not_ready_in_time_keeps_its_connection_and_stores() {
+    for mode in [ConnectMode::Streaming, ConnectMode::ActivePolling, ConnectMode::PassivePolling] {
+        let server = Server::start(|asked| {
+            let features = json!([string("dish", 1, "tofu")]);
+            if asked.number <= 2 {
+                Answer::status(503)
+            } else if asked.path.starts_with("/features/") {
+                Answer::events(vec![(Duration::ZERO, event("features", None, &features))], true)
+            } else {
+                Answer::features(features)
+            }
+        })
+        .await;
+        let closed = Arc::new(AtomicUsize::new(0));
+        let builder = edge(&server, CLIENT_KEY).mode(mode).store(EmptyShelf(closed.clone()));
+        let builder = if mode == ConnectMode::Streaming {
+            builder.reconnect_policy(ReconnectPolicy { status_delay: millis(100), ..Default::default() })
+        } else {
+            builder.poll_interval(millis(100))
+        };
+        let provider = builder.wait_for_ready(millis(50)).build().unwrap();
+        let mut events = provider.events();
+        provider.clone().initialize(&EvaluationContext::default()).await;
+        assert!(matches!(events.recv().await, Ok(ProviderEvent::Error { fatal: false, .. })));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // with passive polling, reading is what asks again
+        while read(&provider, "ling").await != Ok("tofu".into()) {
+            assert!(Instant::now() < deadline, "{mode:?} never became ready");
+            tokio::time::sleep(millis(20)).await;
+        }
+        assert_eq!(events.recv().await, Ok(ProviderEvent::Ready));
+        assert_eq!(server.count(), 3, "{mode:?}");
+        assert_eq!(closed.load(Ordering::SeqCst), 0, "{mode:?}");
+        provider.close();
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+    }
+
+    let server = Server::start(|_| Answer::status(401)).await;
+    let closed = Arc::new(AtomicUsize::new(0));
+    let _provider = initialised(once(&server, CLIENT_KEY).store(EmptyShelf(closed.clone()))).await;
+    assert_eq!(closed.load(Ordering::SeqCst), 1, "a rejection is final");
+}
+
+#[tokio::test]
+async fn changes_without_a_new_version_are_reported_but_not_a_new_contexts_values() {
+    let server = Server::start(|asked| {
+        Answer::features(json!([string("dish", 1, &format!("{:?}", asked.header("x-featurehub")))]))
+    })
+    .await;
+    let provider = initialised(once(&server, SERVER_KEY)).await;
+    let mut events = provider.events();
+    let send = |features: Value| provider.repository().apply_event("features", &features.to_string());
+    let with = |field: &str, value: Value| {
+        let mut feature = string("dish", 1, "tofu");
+        feature[field] = value;
+        json!([feature, string("drink", 1, "tea")])
+    };
+    let changed = |keys: &[&str]| ProviderEvent::ConfigurationChanged {
+        flags_changed: keys.iter().map(|&k| k.into()).collect(),
+    };
+
+    send(json!([string("dish", 1, "tofu"), string("drink", 1, "tea")]));
+    assert_eq!(events.try_recv(), Ok(changed(&["dish", "drink"])));
+    for (field, value) in
+        [("value", json!("char-siu")), ("l", json!(true)), ("v", json!("isaan")), ("id", json!("2"))]
+    {
+        send(with(field, value.clone()));
+        assert_eq!(events.try_recv(), Ok(changed(&["dish"])), "{field}");
+        send(with(field, value));
+        assert!(events.try_recv().is_err(), "the same {field} again");
+        send(with("l", json!(false)));
+        assert_eq!(events.try_recv(), Ok(changed(&["dish"])), "{field} back");
+    }
+    let mut both = json!([string("dish", 1, "char-siu"), string("drink", 1, "tea")]);
+    both[1]["l"] = json!(true);
+    send(both);
+    assert_eq!(events.try_recv(), Ok(changed(&["dish", "drink"])));
+
+    send(json!([string("dish", 1, "tofu")]));
+    assert_eq!(events.try_recv(), Ok(changed(&["dish", "drink"])));
+    assert!(read(&provider, "orm").await.unwrap().contains("orm"));
+    assert!(events.try_recv().is_err(), "another context's value is not a change");
+    send(json!([string("dish", 1, "a date strategy began to match")]));
+    assert_eq!(events.try_recv(), Ok(changed(&["dish"])));
+}
+
+#[tokio::test]
+async fn a_delete_is_of_the_feature_with_its_id_or_else_its_key() {
+    let provider = builder().transport(Pusher).build().unwrap();
+    let repository = provider.repository();
+    for (held, deleted, stays) in [
+        ("2", json!({"id": "1", "key": "ling-orm"}), true),
+        ("2", json!({"id": "2", "key": "ling-orm"}), false),
+        ("2", json!({"id": "2"}), false),
+        ("2", json!({"key": "ling-orm"}), false),
+        ("", json!({"id": "1", "key": "ling-orm"}), false),
+        ("", json!({"id": "1", "key": "fiona"}), true),
+    ] {
+        let feature = FeatureState::new(held, "ling-orm", 1, FeatureType::String);
+        repository.set_features(vec![feature], Source::FeatureHub);
+        repository.apply_event("delete_feature", &deleted.to_string());
+        assert_eq!(repository.feature("ling-orm").is_some(), stays, "{held:?} {deleted}");
+    }
+}
+
 #[tokio::test]
 async fn a_context_can_be_asked_for_again_without_waiting_while_a_stores_features_are_held() {
     let server = Server::start(|asked| match asked.number {

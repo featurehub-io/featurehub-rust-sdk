@@ -38,7 +38,8 @@ pub enum ProviderEvent {
     },
     /// No more updates will arrive. Flags still resolve, from the last features.
     Stale,
-    /// Features were added, removed or changed.
+    /// Features were added, removed or changed. A value that is only different because it is for another evaluation
+    /// context is not a change.
     ConfigurationChanged {
         /// Their keys.
         flags_changed: Vec<String>,
@@ -92,10 +93,8 @@ impl Events {
     fn on_repository_event(&self, event: &RepositoryEvent, status: Status) {
         let mut emitted = self.emitted();
         match event {
-            RepositoryEvent::FeaturesChanged { reversioned, .. }
-                if emitted.ready && !reversioned.is_empty() =>
-            {
-                self.send(ProviderEvent::ConfigurationChanged { flags_changed: reversioned.clone() });
+            RepositoryEvent::FeaturesChanged { updated, .. } if emitted.ready && !updated.is_empty() => {
+                self.send(ProviderEvent::ConfigurationChanged { flags_changed: updated.clone() });
             }
             _ => self.follow(&mut emitted, status),
         }
@@ -343,7 +342,8 @@ impl FeatureHubProvider {
         let status = repository.status();
         self.0.events.follow(&mut emitted, status);
         drop(emitted);
-        if !in_time || status.readiness == Readiness::Failed {
+        // one that was only not ready in time can still become ready
+        if status.readiness == Readiness::Failed {
             for store in stores {
                 store.close();
             }
