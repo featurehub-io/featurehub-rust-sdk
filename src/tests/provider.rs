@@ -1051,6 +1051,131 @@ async fn tracked_events_reach_the_usage_plugins_and_change_nothing() {
 // --- updates ---
 
 #[tokio::test]
+async fn the_hosts_query_comes_first_wherever_edge_is_asked() {
+    let server = Server::start(|asked| {
+        if asked.method == "PUT" {
+            Answer::status(200)
+        } else if asked.path == "/edge/features" {
+            // several environments, whose features are all held
+            let environments = json!([
+                {"id": "isaan", "features": [string("dish", 1, "tofu")]},
+                {"id": "kohn-kaen", "features": [string("drink", 1, "chago")]},
+            ]);
+            Answer::text(environments.to_string())
+        } else {
+            let features = json!([string("dish", 1, "tofu")]);
+            Answer::events(vec![(Duration::ZERO, event("features", None, &features))], true)
+        }
+    })
+    .await;
+    let own = "contextSha=0&sdk_version=2";
+    for slash in ["", "/"] {
+        for query in
+            ["tenant=omu%26co&shop=kwong+pastry", "sdk_version=9&tenant=omu%26co&apiKey=x&shop=kwong+pastry"]
+        {
+            let kept = "tenant=omu%26co&shop=kwong+pastry";
+            let host = format!("{}/edge{slash}?{query}", server.url);
+            let configured = || builder().host(&host).api_key(CLIENT_KEY).header("x-shop", "omu&co");
+            let last = || {
+                let asked = server.asked().pop().unwrap();
+                assert_eq!(asked.header("x-shop"), Some("omu&co"));
+                (asked.method, asked.path, asked.query)
+            };
+
+            let polling = initialised(configured().poll_interval(Duration::ZERO)).await;
+            let polled = format!("{kept}&apiKey=default%2Fling%2Form*kwong&{own}");
+            assert_eq!(last(), ("GET".into(), "/edge/features".into(), polled));
+            for (key, value) in [("dish", "tofu"), ("drink", "chago")] {
+                assert_eq!(polling.repository().feature(key).unwrap().value, value);
+            }
+
+            let _streaming = initialised(configured().mode(ConnectMode::Streaming)).await;
+            let path = format!("/edge/features/{CLIENT_KEY}");
+            assert_eq!(last(), ("GET".into(), path.clone(), format!("{kept}&{own}")));
+
+            let updater = FeatureUpdater::new(&host, CLIENT_KEY).unwrap();
+            let updater = updater.with_headers(&[("x-shop".into(), "omu&co".into())]).unwrap();
+            for (key, segment) in [
+                ("char-siu/uni?a=1&b#c%", "char-siu%2Funi%3Fa%3D1%26b%23c%25"),
+                ("หลิงหลิง", "%E0%B8%AB%E0%B8%A5%E0%B8%B4%E0%B8%87%E0%B8%AB%E0%B8%A5%E0%B8%B4%E0%B8%87"),
+            ] {
+                assert!(updater.update(key, &FeatureUpdate::lock()).await.is_success());
+                assert_eq!(last(), ("PUT".into(), format!("{path}/{segment}"), kept.into()));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_hosts_query_is_sent_byte_for_byte() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    // the request line as it is on the wire: a server's library could change it
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let query = "t=%7e%7E%41%2d%e0+x%20&flag&t=2";
+    let host = format!("http://{}/edge/?{query}", listener.local_addr().unwrap());
+    let request_line = || async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut line = String::new();
+        BufReader::new(&mut socket).read_line(&mut line).await.unwrap();
+        let _ = socket
+            .write_all(b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+            .await;
+        line.trim_end().to_owned()
+    };
+    let own = "contextSha=0&sdk_version=2";
+
+    for (mode, expected) in [
+        (
+            ConnectMode::PassivePolling,
+            format!("GET /edge/features?{query}&apiKey=default%2Fling%2Form*kwong&{own} HTTP/1.1"),
+        ),
+        (ConnectMode::Streaming, format!("GET /edge/features/{CLIENT_KEY}?{query}&{own} HTTP/1.1")),
+    ] {
+        let mut builder = builder().host(&host).api_key(CLIENT_KEY).mode(mode);
+        if mode != ConnectMode::Streaming {
+            builder = builder.poll_interval(Duration::ZERO);
+        }
+        let provider = builder.build().unwrap();
+        provider.transport().unwrap().start().await;
+        assert_eq!(request_line().await, expected);
+    }
+    let updater = FeatureUpdater::new(&host, CLIENT_KEY).unwrap();
+    let update = FeatureUpdate::lock();
+    let (line, _) = tokio::join!(request_line(), updater.update("tofu", &update));
+    assert_eq!(line, format!("PUT /edge/features/{CLIENT_KEY}/tofu?{query} HTTP/1.1"));
+}
+
+#[tokio::test]
+async fn a_date_rule_uses_the_clock_for_an_absent_attribute_but_not_an_empty_list() {
+    let rule = |kind: &str, conditional: &str, date: &str| {
+        let key = format!("{kind}-{conditional}");
+        json!({"id": key, "key": key, "version": 1, "type": "STRING", "value": "default", "strategies": [{
+            "id": "always-wonder", "value": "matched", "attributes": [
+                {"conditional": conditional, "fieldName": "joined", "type": kind, "values": [date]}
+            ],
+        }]})
+    };
+    let rules = [
+        ("DATE", "GREATER", "2000-01-01"),
+        ("DATE", "NOT_EQUALS", "2000-01-01"),
+        ("DATETIME", "GREATER", "2000-01-01T00:00:00Z"),
+        ("DATETIME", "NOT_EQUALS", "2000-01-01T00:00:00Z"),
+    ];
+    let features = json!(rules.map(|(kind, conditional, date)| rule(kind, conditional, date)));
+    let server = Server::start(move |_| Answer::features(features.clone())).await;
+    let provider = initialised(once(&server, CLIENT_KEY)).await;
+    let empty = user("orm").with_custom_field("joined", list(Vec::<String>::new()));
+    for (kind, conditional, _) in rules {
+        let key = format!("{kind}-{conditional}");
+        for (context, expected) in [(user("orm"), "matched"), (empty.clone(), "default")] {
+            let details = provider.resolve_string_value(&key, &context).await.unwrap();
+            assert_eq!(details.value, expected, "{key}, {context:?}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn updates_are_put_to_edge_once_each() {
     let server = Server::start(|asked| {
         let status = asked.path.rsplit('/').next().unwrap().parse().unwrap();

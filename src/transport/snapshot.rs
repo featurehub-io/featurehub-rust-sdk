@@ -4,9 +4,10 @@ use async_trait::async_trait;
 use reqwest::header::{HeaderMap, ACCEPT, ETAG, IF_NONE_MATCH};
 use serde_json::Value;
 
+use super::edge::split_url;
 use super::polling::{describe, etag_for, store_etag, Fetch, Fetched, StoredEtag};
 use super::TransportTarget;
-use crate::js::{decode_query_component, encode_uri_component};
+use crate::js::{encode_query, sendable_query};
 use crate::model::FeatureState;
 use crate::repository::{FeatureRepository, Source, SourceContext};
 
@@ -28,24 +29,22 @@ impl SnapshotFetch {
     }
 }
 
-/// The URL's own parameters, then the context's, which replace any of the same name.
-fn url_for(url: &str, context: &SourceContext) -> String {
+/// The URL's own parameters, then the context's, which replace any of the same name, sorted by their encoded names
+/// (feature-snapshot-protocol.yaml `client.request.url_construction`).
+pub(crate) fn url_for(url: &str, context: &SourceContext) -> String {
     if context.attributes.is_empty() {
-        return url.to_owned();
+        let url = url.split('#').next().unwrap_or_default();
+        return match url.split_once('?') {
+            Some((base, query)) => format!("{base}?{}", sendable_query(query)),
+            None => url.to_owned(),
+        };
     }
-    let (base, query) = url.split_once('?').unwrap_or((url, ""));
-    let mut parameters: Vec<String> = query
-        .split('&')
-        .filter(|part| {
-            let name = decode_query_component(part.split('=').next().unwrap_or_default());
-            !part.is_empty() && !context.attributes.contains_key(&name)
-        })
-        .map(Into::into)
-        .collect();
-    for (name, values) in &context.attributes {
-        for value in values {
-            parameters.push(format!("{}={}", encode_uri_component(name), encode_uri_component(value)));
-        }
+    let (base, mut parameters) = split_url(url, |name| !context.attributes.contains_key(name));
+    let mut attributes: Vec<_> =
+        context.attributes.iter().map(|(name, values)| (encode_query(name), values)).collect();
+    attributes.sort();
+    for (name, values) in attributes {
+        parameters.extend(values.iter().map(|value| format!("{name}={}", encode_query(value))));
     }
     format!("{base}?{}", parameters.join("&"))
 }
