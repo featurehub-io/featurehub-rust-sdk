@@ -1,14 +1,26 @@
 //! Requests to FeatureHub Edge (featurehub-protocol.yaml `featurehub_edge`).
 
 use crate::context::context_sha;
-use crate::js::{decode_query_component, encode_uri_component};
+use crate::js::{encode_query, encode_uri_component, parameter_name, sendable_query};
 use crate::repository::SourceContext;
 
 /// The protocol generation. It is not this SDK's version, and is the same for every SDK that speaks it.
 const SDK_VERSION: &str = "2";
 pub(crate) const CONTEXT_HEADER: &str = "x-featurehub";
 
-/// Edge's URL: its base without a trailing slash, and any query string it carries, without the SDK's own parameters.
+/// Splits a URL, without its fragment, into what is before its query and the query's parameters, each as it is
+/// sent. Leaves out those with a name that is not `kept`.
+pub(crate) fn split_url(url: &str, kept: impl Fn(&str) -> bool) -> (&str, Vec<String>) {
+    let url = url.split('#').next().unwrap_or_default();
+    let (base, query) = url.split_once('?').unwrap_or((url, ""));
+    let query = sendable_query(query);
+    let parameters = query.split('&').filter(|part| !part.is_empty() && kept(&parameter_name(part)));
+    (base, parameters.map(Into::into).collect())
+}
+
+/// Edge's URL (featurehub-protocol.yaml `featurehub_edge.request_url`). A CDN keys on the URL as it is sent, so every
+/// SDK builds the same one: its base without trailing slashes or `/features`, and any query it carries without the
+/// SDK's own parameters.
 #[derive(Clone, Debug)]
 pub(crate) struct EdgeUrl {
     base: String,
@@ -17,20 +29,17 @@ pub(crate) struct EdgeUrl {
 
 impl EdgeUrl {
     pub(crate) fn new(host: &str) -> Self {
-        let (base, query) = host.split_once('?').unwrap_or((host, ""));
         let own = ["apiKey", "contextSha", "sdk_version", "xfeaturehub"];
-        let is_own = |part: &str| {
-            let name = part.split('=').next().unwrap_or_default();
-            own.contains(&decode_query_component(name).as_str())
+        let (base, query) = split_url(host, |name| !own.contains(&name));
+        let base = base.trim_end_matches('/');
+        // after the scheme, as a server can be called "features"
+        let path = base.split_once("://").map_or(base, |(_, path)| path);
+        let base = if path.ends_with("/features") {
+            base.trim_end_matches("features").trim_end_matches('/')
+        } else {
+            base
         };
-        Self {
-            base: base.trim_end_matches('/').to_owned(),
-            query: query
-                .split('&')
-                .filter(|part| !part.is_empty() && !is_own(part))
-                .map(Into::into)
-                .collect(),
-        }
+        Self { base: base.to_owned(), query }
     }
 
     fn url(&self, path: &str, parameters: Vec<String>) -> String {
@@ -40,7 +49,7 @@ impl EdgeUrl {
     }
 
     pub(crate) fn polling(&self, api_key: &str, context: &SourceContext) -> String {
-        let mut parameters = vec![format!("apiKey={}", encode_uri_component(api_key))];
+        let mut parameters = vec![format!("apiKey={}", encode_query(api_key))];
         parameters.extend(version_parameters(context));
         self.url("/features", parameters)
     }

@@ -81,8 +81,44 @@ pub(crate) fn encode_uri_component(text: &str) -> String {
     out
 }
 
-/// Decodes a query component: `%XX`, and `+` as a space.
+/// A name or value of an SDK's own in a query: as [`encode_uri_component`], and `'` as `%27`, which is how URL libraries
+/// that follow the WHATWG standard always send it (featurehub-protocol.yaml `request_url.query_encode`).
+pub(crate) fn encode_query(text: &str) -> String {
+    encode_uri_component(text).replace('\'', "%27")
+}
+
+/// A query that was given, as it is sent: without tabs and line breaks, and with every character encoded that a query
+/// cannot have, a `%` that starts no escape included (`request_url.invalid_characters`).
+pub(crate) fn sendable_query(query: &str) -> String {
+    use std::fmt::Write;
+    let bytes: Vec<u8> = query.bytes().filter(|byte| !b"\t\n\r".contains(byte)).collect();
+    let is_hex = |at: usize| bytes.get(at).is_some_and(u8::is_ascii_hexdigit);
+    let mut out = String::with_capacity(bytes.len());
+    for (i, &byte) in bytes.iter().enumerate() {
+        let as_given = byte.is_ascii_alphanumeric()
+            || b"-._~!$()*+,;=:@/?&".contains(&byte)
+            || (byte == b'%' && is_hex(i + 1) && is_hex(i + 2));
+        if as_given {
+            out.push(byte as char);
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+/// Decodes a query component: `%XX`, and `+` as a space. What is not valid is kept as well as it can be.
 pub(crate) fn decode_query_component(text: &str) -> String {
+    String::from_utf8_lossy(&decode_bytes(text)).into_owned()
+}
+
+/// Decodes the name of a query's parameter, `name=value`; if it cannot be decoded, it is as it was written.
+pub(crate) fn parameter_name(parameter: &str) -> String {
+    let name = parameter.split('=').next().unwrap_or_default();
+    String::from_utf8(decode_bytes(name)).unwrap_or_else(|_| name.to_owned())
+}
+
+fn decode_bytes(text: &str) -> Vec<u8> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -99,7 +135,7 @@ pub(crate) fn decode_query_component(text: &str) -> String {
         }
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 /// SHA-256 as 64 lowercase hex characters.
@@ -143,7 +179,19 @@ mod tests {
     }
 
     #[test]
+    fn queries_encode_what_they_cannot_have() {
+        assert_eq!(encode_query("O'Neil & co"), "O%27Neil%20%26%20co");
+        let allowed = "azAZ09-._~!$()*+,;=:@/?&%7e%E0";
+        assert_eq!(sendable_query(allowed), allowed);
+        assert_eq!(sendable_query("a\tb\r\n% %z %4 %\t41 100%"), "ab%25%20%25z%20%254%20%41%20100%25");
+        assert_eq!(sendable_query("'\"<>{}|^`[]\\#"), "%27%22%3C%3E%7B%7D%7C%5E%60%5B%5D%5C%23");
+        assert_eq!(sendable_query("\0\u{1f}\u{7f}玲"), "%00%1F%7F%E7%8E%B2");
+    }
+
+    #[test]
     fn query_components_decode() {
         assert_eq!(decode_query_component("omu%26co+kwong%20pastry%"), "omu&co kwong pastry%");
+        assert_eq!(parameter_name("k%77ong+pastry=%zz=1"), "kwong pastry");
+        assert_eq!(parameter_name("%6Cing%e0"), "%6Cing%e0");
     }
 }
