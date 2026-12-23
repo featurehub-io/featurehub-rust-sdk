@@ -1,7 +1,7 @@
 //! The OpenFeature provider.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
@@ -110,6 +110,8 @@ struct Inner {
     closed: AtomicBool,
     /// Held by the resolution that is changing the context, or waiting for its features.
     turn: tokio::sync::Mutex<()>,
+    /// How many times the transport has finished asking for a context's features, whether or not it got them.
+    answered: Arc<AtomicU64>,
 }
 
 impl Inner {
@@ -183,6 +185,7 @@ impl FeatureHubProvider {
             started: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             turn: tokio::sync::Mutex::default(),
+            answered: Arc::default(),
         }))
     }
 
@@ -284,6 +287,11 @@ impl FeatureHubProvider {
         repository.status().has_features.then(|| repository.view())
     }
 
+    #[cfg(test)]
+    pub(crate) fn transport(&self) -> Option<Arc<dyn crate::transport::Transport>> {
+        self.0.config.transport.clone()
+    }
+
     fn is_closed(&self) -> bool {
         self.0.closed.load(Ordering::SeqCst)
     }
@@ -355,7 +363,8 @@ impl FeatureHubProvider {
     ///
     /// Resolutions take turns: one for another context starts a change, and it and those behind it wait.
     ///
-    /// With `ask_again`, the source is asked again if its request failed. A store's features do until it answers.
+    /// With `ask_again`, the source is asked again if its request failed, other than while this waited for its turn:
+    /// callers at the same time share one request. A store's features do until it answers.
     async fn await_context(
         &self,
         context: &FeatureContext,
@@ -366,10 +375,16 @@ impl FeatureHubProvider {
         let wire = context.wire();
         let header = header_of(&wire);
         let ask_source = || {
+            if self.is_closed() {
+                return; // while this waited for its turn
+            }
             if let (Some(transport), false) = (&self.0.config.transport, repository.status().stopped()) {
-                let transport = transport.clone();
+                let (transport, answered) = (transport.clone(), self.0.answered.clone());
                 // it carries on if this resolution stops waiting
-                tokio::spawn(async move { transport.context_changed().await });
+                tokio::spawn(async move {
+                    transport.context_changed().await;
+                    answered.fetch_add(1, Ordering::SeqCst);
+                });
             }
         };
         if let Some(features) = repository.view_for(&header) {
@@ -381,9 +396,10 @@ impl FeatureHubProvider {
 
         let not_ready = |message: &str| failure(EvaluationErrorCode::ProviderNotReady, message);
         let late = || not_ready("the features for this evaluation context have not arrived");
+        let answered = self.0.answered.load(Ordering::SeqCst);
         let _turn = timeout_at(deadline, self.0.turn.lock()).await.map_err(|_| late())?;
         let changed = repository.change_context(&header, wire);
-        if changed || ask_again {
+        if changed || (ask_again && self.0.answered.load(Ordering::SeqCst) == answered) {
             ask_source();
         }
 

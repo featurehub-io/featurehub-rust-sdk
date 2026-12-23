@@ -104,6 +104,8 @@ struct State {
     context: Arc<SourceContext>,
     /// The header of the context the features held belong to.
     held_for: String,
+    /// The application has asked for a context's features.
+    context_chosen: bool,
     listeners: Vec<(u64, Listener)>,
     next_listener: u64,
     /// Events not delivered yet, each with the listeners there were when it happened.
@@ -149,6 +151,7 @@ impl FeatureRepository {
                 status,
                 context: Arc::default(),
                 held_for: String::new(),
+                context_chosen: false,
                 listeners: Vec::new(),
                 next_listener: 0,
                 queue: VecDeque::new(),
@@ -478,17 +481,24 @@ impl FeatureRepository {
         self.publish(state, events);
     }
 
-    /// The first context, set before any store is attached.
+    /// The first context, set before any store is attached, unless the application has already asked for one: its
+    /// features may be on their way, and something waiting for them.
     pub(crate) fn start_context(&self, header: &str, attributes: BTreeMap<String, Vec<String>>) {
         let mut state = self.lock();
-        let epoch = state.context.epoch;
+        if state.context_chosen || state.status.fetched || state.context.header == header {
+            return;
+        }
+        let epoch = state.context.epoch + 1;
         state.context = Arc::new(SourceContext { header: header.to_owned(), attributes, epoch });
         state.held_for = header.to_owned();
+        state.status.epoch = epoch;
+        self.publish(state, Vec::new());
     }
 
     /// Makes a context the one the source evaluates for. `false` if it already is.
     pub(crate) fn change_context(&self, header: &str, attributes: BTreeMap<String, Vec<String>>) -> bool {
         let mut state = self.lock();
+        state.context_chosen = true;
         if state.context.header == header {
             return false;
         }
