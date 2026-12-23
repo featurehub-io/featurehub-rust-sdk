@@ -123,8 +123,10 @@ impl FeatureHubProviderBuilder {
     /// The API key. Otherwise `FEATUREHUB_CLIENT_API_KEY`, or else `FEATUREHUB_SERVER_API_KEY`.
     ///
     /// Strategies are evaluated in this process for a client-evaluated key (one containing `*`), which is what a
-    /// server that acts for many users needs. FeatureHub evaluates them for a server-evaluated key, for one context
-    /// at a time.
+    /// server that acts for many users needs, with a context for each call.
+    ///
+    /// FeatureHub evaluates them for a server-evaluated key, which is for one user, one provider and one context,
+    /// never more. For another user, close the provider and create a new one.
     pub fn api_key(mut self, api_key: impl Into<String>) -> Self {
         self.api_key = Some(api_key.into());
         self
@@ -140,6 +142,8 @@ impl FeatureHubProviderBuilder {
     /// Whether your own server (or a custom transport) is sent the context, and evaluates the features for it. By
     /// default it is not: strategies are evaluated here, so the server has to send them. Not used with an API key,
     /// which decides this itself.
+    ///
+    /// A provider that sends the context is for one user and one context, never more, as with a server-evaluated key.
     pub fn send_context(mut self, send_context: bool) -> Self {
         self.send_context = send_context;
         self
@@ -160,8 +164,8 @@ impl FeatureHubProviderBuilder {
         self
     }
 
-    /// The longest to wait for features: to initialise, and for those of a new context with a server-evaluated key.
-    /// 10 seconds by default.
+    /// The longest to wait for features: to initialise, and, with a server-evaluated key, when its one user's
+    /// attributes change. 10 seconds by default.
     pub fn wait_for_ready(mut self, wait: Duration) -> Self {
         self.wait_for_ready = wait;
         self
