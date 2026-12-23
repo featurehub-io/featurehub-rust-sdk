@@ -216,10 +216,16 @@ impl FeatureHubProvider {
         }
     }
 
-    /// Fetches the features for a context, with a server-evaluated API key, and waits until they arrive.
+    /// Fetches the features again when the user's own attributes have changed, with a server-evaluated API key, and
+    /// waits until they arrive.
     ///
-    /// Resolving a flag for a new context does this by itself. Unlike that, this asks FeatureHub again if an earlier
-    /// request for the same context failed. Where strategies are evaluated in this process there is nothing to do.
+    /// Such a key is for one user, one provider and one context, never more. Do not use this to change to another user:
+    /// [close](Self::close) the provider and create a new one. A server that handles many users needs a client-evaluated
+    /// key, with a context for each call.
+    ///
+    /// Resolving a flag with the changed context does this by itself. Unlike that, this asks FeatureHub again if an
+    /// earlier request for the same context failed. Where strategies are evaluated in this process there is nothing to
+    /// do.
     pub async fn set_context(&self, context: &EvaluationContext) -> EvaluationResult<()> {
         let context = FeatureContext::from_open_feature(context)
             .map_err(|error| failure(EvaluationErrorCode::InvalidContext, error.to_string()))?;

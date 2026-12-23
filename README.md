@@ -63,10 +63,15 @@ Which API key?
 Use a **client-evaluated** key (one containing `*`) in a server that acts for many users. The provider holds the
 rollout strategies and evaluates them for the context of each call, without a request.
 
-With a **server-evaluated** key, FeatureHub evaluates the strategies, and the provider holds the features of one
-context at a time. It suits a batch process or a tool that acts for one user. Resolving a flag for a different context
-fetches that context's features first, and every other call waits meanwhile. If they do not arrive within
-`wait_for_ready`, the result is a `ProviderNotReady` error.
+A **server-evaluated** key is for **one user, one provider and one context, never more**. FeatureHub evaluates the
+strategies, and the provider holds the features of that one context. It suits a batch process or a tool that acts for
+one user. Never use it in a server that handles requests for many users: that needs a client-evaluated key, with a
+context for each call.
+
+That user's own attributes may change, such as their plan. Resolving a flag with the changed context, or calling
+`provider.set_context` with it, fetches the features again, and every other call waits meanwhile. If they do not arrive
+within `wait_for_ready`, the result is a `ProviderNotReady` error. For another user, close the provider and create a new
+one.
 
 Reading features
 ----------------
@@ -149,7 +154,7 @@ These supply what you do not set in code:
 |--------------------------------------|------------------------------------------------------------------------|
 | `FEATUREHUB_EDGE_URL`                | The host                                                               |
 | `FEATUREHUB_CLIENT_API_KEY`          | A client-evaluated API key                                             |
-| `FEATUREHUB_SERVER_API_KEY`          | A server-evaluated API key, if there is no client-evaluated one        |
+| `FEATUREHUB_SERVER_API_KEY`          | A server-evaluated API key (one user only), if the one above is not set |
 | `FEATUREHUB_CONNECT_TYPE`            | `streaming`, `active` or `passive`                                     |
 | `FEATUREHUB_CONNECT_INTERVAL`        | The poll interval                                                      |
 | `FEATUREHUB_POLLING_REQ_TIMEOUT`     | How long a poll may take. No limit by default                          |
@@ -246,7 +251,8 @@ Its last argument, `include_strategies`, decides what a request **without** a qu
 
 Another Rust server can read from yours with `features_url`. By default it evaluates strategies itself and sends no
 context, so **your server must pass `true`**, or every feature will have its default value. If your server passes
-`false`, set `send_context(true)`; the provider then holds one context at a time, as with a server-evaluated key.
+`false`, set `send_context(true)`. As with a server-evaluated key, the provider is then for one user and one context,
+never more.
 
 ```rust,no_run
 use std::time::Duration;

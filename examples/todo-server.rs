@@ -6,6 +6,9 @@
 //! ```
 //!
 //! It implements the server of the todo-server end-to-end tests that every FeatureHub SDK shares.
+//!
+//! Its requests are for many users, so it needs a client-evaluated API key: a server-evaluated one is for one user, one
+//! provider and one context, never more.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
