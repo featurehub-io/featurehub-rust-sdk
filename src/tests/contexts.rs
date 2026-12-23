@@ -341,3 +341,46 @@ async fn the_sdks_headers_replace_the_http_clients_defaults() {
         assert_eq!(asked[1].header(name), Some(own));
     }
 }
+
+/// The last context's value must not stay because its version is higher (conformance `new-context-older-version`).
+#[test]
+fn a_new_contexts_first_features_replace_those_held_whatever_the_versions() {
+    let dish = |version, value: &str| {
+        vec![FeatureState::new("1", "dish", version, FeatureType::String).with_value(value)]
+    };
+    for source in [Source::FeatureHub, Source::Store("juad")] {
+        let repository = FeatureRepository::new();
+        let read = || repository.view_for("userkey=orm").unwrap()["dish"].value.clone();
+        repository.change_context("userkey=ling", Default::default());
+        repository.set_features(dish(5, "for ling"), Source::FeatureHub);
+
+        repository.change_context("userkey=orm", Default::default());
+        repository.set_features(dish(4, "for orm"), source.clone());
+        assert_eq!(read(), "for orm", "{source:?}");
+        // only the first: after that an older version is late
+        repository.set_features(dish(3, "late"), source.clone());
+        assert_eq!(read(), "for orm", "{source:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_older_version_for_another_user_is_that_users() {
+    for mode in MODES {
+        let server = Server::start(|asked| {
+            let (version, who) = if header_of(asked) == "userkey=orm" { (4, "orm") } else { (5, "ling") };
+            let features = json!([string("dish", version, who)]);
+            if asked.path == "/features" {
+                Answer::features(features)
+            } else {
+                Answer::events(vec![(Duration::ZERO, event("features", None, &features))], true)
+            }
+        })
+        .await;
+        let provider = fetching(&server, mode);
+        provider.clone().initialize(&user("ling")).await;
+        for who in ["ling", "orm", "ling"] {
+            let found = provider.resolve_string_value("dish", &user(who)).await.unwrap().value;
+            assert_eq!(found, who, "{mode:?}");
+        }
+    }
+}

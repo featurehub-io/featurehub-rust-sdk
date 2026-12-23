@@ -367,16 +367,9 @@ impl FeatureRepository {
         let features: Vec<Arc<FeatureState>> = features.into_iter().map(Arc::new).collect();
         let held = state.features.clone();
         let from_source = source == Source::FeatureHub;
-        let mut set: HashMap<String, Arc<FeatureState>> = HashMap::with_capacity(features.len());
-        for feature in &features {
-            // a key can be there twice: the source's newest is used, but a store adds the one made again at its end
-            let newest =
-                set.get(&feature.key).is_none_or(|other| !from_source || feature.version >= other.version);
-            if newest {
-                set.insert(feature.key.clone(), feature.clone());
-            }
-        }
-        let set = merge(&held, set, from_source);
+        // what is held until a new context's features arrive is the last one's: none of it may stay, whatever its version
+        let replaced = if state.status.awaiting_context { Features::default() } else { held.clone() };
+        let set = merge(&replaced, &features, from_source, state.status.fetched);
 
         let mut events = vec![RepositoryEvent::FeaturesReceived(features, source)];
         if state.status.has_features {
@@ -408,10 +401,16 @@ impl FeatureRepository {
             return false;
         }
         let feature = Arc::new(feature);
+        let (from_source, fetched) = (source == Source::FeatureHub, state.status.fetched);
         let mut events = vec![RepositoryEvent::FeatureReceived(feature.clone(), source)];
         let before = state.features.clone();
         let renamed = held_under_another_key(&before, &feature);
-        if before.get(&feature.key).into_iter().chain(renamed).all(|held| replaces(&feature, held)) {
+        let accepted = before
+            .get(&feature.key)
+            .into_iter()
+            .chain(renamed)
+            .all(|held| replaces(&feature, held) && !out_of_date(&feature, held, from_source, fetched));
+        if accepted {
             let mut set = (*before).clone();
             if let Some(renamed) = renamed {
                 set.remove(&renamed.key);
@@ -638,33 +637,90 @@ fn held_under_another_key<'h>(
     held.values().find(|held| held.id == feature.id)
 }
 
+/// Whether a store's copy is from before the source renamed the feature held or changed its type, which FeatureHub does
+/// without a new version. The source's own features never are, nor is anything before the source has sent this context's:
+/// what is held then may be another context's.
+fn out_of_date(incoming: &FeatureState, held: &FeatureState, from_source: bool, fetched: bool) -> bool {
+    !from_source
+        && fetched
+        && !held.id.is_empty()
+        && incoming.id == held.id
+        && incoming.version == held.version
+        && (incoming.key != held.key || incoming.feature_type != held.feature_type)
+}
+
 /// A full set, with the features held in place of those the update rule rejects.
 fn merge(
     held: &HashMap<String, Arc<FeatureState>>,
-    mut set: HashMap<String, Arc<FeatureState>>,
+    features: &[Arc<FeatureState>],
     from_source: bool,
+    fetched: bool,
 ) -> HashMap<String, Arc<FeatureState>> {
     let by_id: HashMap<&str, &Arc<FeatureState>> =
         held.values().filter(|held| !held.id.is_empty()).map(|held| (held.id.as_str(), held)).collect();
     let renamed = |feature: &FeatureState| {
         by_id.get(feature.id.as_str()).copied().filter(|held| held.key != feature.key)
     };
-    // the ids that leave their keys free; the source's own set is applied whatever the keys were
-    let moved: HashSet<String> = set
-        .values()
-        .filter(|feature| renamed(feature).is_some_and(|held| from_source || replaces(feature, held)))
-        .map(|feature| feature.id.clone())
-        .collect();
-    let mut kept = Vec::new();
-    set.retain(|key, feature| {
-        let renamed = renamed(feature).filter(|_| !from_source);
-        let current = held.get(key).filter(|current| {
-            // in the source's own full set, a different id is a feature that was made again
+    let accepts = |feature: &FeatureState, held: &FeatureState| {
+        replaces(feature, held) && !out_of_date(feature, held, from_source, fetched)
+    };
+
+    // the features that a store has under their old keys: they stay as they are held
+    let renamed_since = |feature: &FeatureState| {
+        renamed(feature).filter(|held| out_of_date(feature, held, from_source, fetched))
+    };
+    let mut kept: Vec<_> = features.iter().filter_map(|feature| renamed_since(feature)).cloned().collect();
+    let kept_ids: HashMap<String, String> =
+        kept.iter().map(|feature| (feature.key.clone(), feature.id.clone())).collect();
+
+    let mut set: HashMap<String, Arc<FeatureState>> = HashMap::with_capacity(features.len());
+    for feature in features {
+        if renamed_since(feature).is_some() {
+            continue;
+        }
+        // nor does another feature that the store still has under one's new key replace it
+        if !feature.id.is_empty() && kept_ids.get(&feature.key).is_some_and(|id| *id != feature.id) {
+            kept.extend(renamed(feature).cloned());
+            continue;
+        }
+        // a key can be there twice: the source's newest is used, but a store adds the one made again at its end
+        if set.get(&feature.key).is_none_or(|other| !from_source || feature.version >= other.version) {
+            set.insert(feature.key.clone(), feature.clone());
+        }
+    }
+
+    // what the feature held under its key says of one, unless that has left the key or, in the source's own full set, was
+    // deleted and made again with another id
+    let in_its_way = |feature: &FeatureState, moved: &HashSet<String>| {
+        held.get(&feature.key).filter(|current| {
             let made_again =
                 from_source && current.id != feature.id && !current.id.is_empty() && !feature.id.is_empty();
             !made_again && !moved.contains(&current.id)
-        });
-        let accepted = renamed.into_iter().chain(current).all(|held| replaces(feature, held));
+        })
+    };
+    // the ids that leave their keys free; the source's own set is applied whatever the keys were
+    let mut moved: HashSet<String> = set
+        .values()
+        .filter(|feature| renamed(feature).is_some_and(|held| from_source || accepts(feature, held)))
+        .map(|feature| feature.id.clone())
+        .collect();
+    // one whose new key is refused stays where it is, and that can refuse another its own
+    loop {
+        let refused: Vec<String> = set
+            .values()
+            .filter(|feature| moved.contains(&feature.id))
+            .filter(|feature| in_its_way(feature, &moved).is_some_and(|current| !accepts(feature, current)))
+            .map(|feature| feature.id.clone())
+            .collect();
+        if refused.is_empty() {
+            break;
+        }
+        moved.retain(|id| !refused.contains(id));
+    }
+    set.retain(|_, feature| {
+        let renamed = renamed(feature).filter(|_| !from_source);
+        let current = in_its_way(feature, &moved);
+        let accepted = renamed.into_iter().chain(current).all(|held| accepts(feature, held));
         if !accepted {
             kept.extend(renamed.into_iter().chain(current).cloned());
         }
@@ -692,7 +748,7 @@ fn changes(
     let mut updated = Vec::new();
     for (key, feature) in after {
         match before.get(key) {
-            Some(held) if Arc::ptr_eq(held, feature) => {}
+            Some(held) if Arc::ptr_eq(held, feature) || held.same_as(feature) => {}
             Some(held) if new_context && held.version == feature.version && held.id == feature.id => {
                 changed.push(key.clone());
             }
