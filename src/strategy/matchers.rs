@@ -222,6 +222,9 @@ fn regex(text: &str) -> Option<Arc<Regex>> {
                 // the engine would join two of these into one character: written out, it does not
                 pattern.push(surrogate);
                 rest.truncate(rest.len() - 5);
+            } else if rest.ends_with(&[u16::from(b'{'), u16::from(b'u')]) {
+                // the engine takes a code point here, but without flags this is the letter u, and a repeat
+                pattern.extend(rest.pop().map(u32::from));
             } else {
                 pattern.push(u32::from(unit));
                 pattern.extend(rest.pop().map(u32::from));
