@@ -93,8 +93,10 @@ impl Fetch for SnapshotFetch {
             304 if conditional => return Ok(Fetched::Unchanged),
             // unlike FeatureHub, your own server may limit the rate of requests
             400..=428 | 430..=499 => {
+                if !repository.connection_failed_at(Some(context.epoch)) {
+                    return Ok(Fetched::Superseded);
+                }
                 log::error!("the features server rejected the request ({status})");
-                repository.connection_failed();
                 return Ok(Fetched::Stopped);
             }
             _ => return Err(format!("the features server answered {status}")),

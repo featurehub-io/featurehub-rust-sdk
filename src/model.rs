@@ -98,14 +98,16 @@ impl FeatureState {
         self
     }
 
-    /// Same version, value, lock, strategy, id and type: not a change.
+    /// Same version, value, lock, strategy, id, key, type and strategies: not a change.
     pub(crate) fn same_as(&self, other: &Self) -> bool {
         self.version == other.version
             && self.value == other.value
             && self.locked == other.locked
             && self.strategy_id == other.strategy_id
             && self.id == other.id
+            && self.key == other.key
             && self.feature_type == other.feature_type
+            && self.strategies == other.strategies
     }
 }
 

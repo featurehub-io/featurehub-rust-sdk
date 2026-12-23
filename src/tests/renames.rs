@@ -1,0 +1,246 @@
+//! Features that change their key, their id or only their strategies (featurehub-protocol.yaml `repository`).
+
+use open_feature::provider::FeatureProvider;
+use open_feature::EvaluationContext;
+use serde_json::{json, Value};
+
+use super::server::*;
+use crate::provider::ProviderEvent;
+use crate::transport::{Transport, TransportTarget};
+use crate::*;
+
+/// Gives no features itself.
+struct Silent;
+
+#[async_trait]
+impl Transport for Silent {
+    async fn start(&self) {}
+    async fn context_changed(&self) {}
+    fn close(&self) {}
+}
+
+async fn holding(features: Value) -> FeatureHubProvider {
+    let mut provider = builder().transport(|_: TransportTarget| Silent).build().unwrap();
+    provider.repository().apply_event("features", &features.to_string());
+    provider.initialize(&EvaluationContext::default()).await;
+    provider
+}
+
+fn named(id: &str, key: &str, version: i64) -> Value {
+    json!({"id": id, "key": key, "version": version, "type": "STRING", "value": format!("{key} {version}")})
+}
+
+fn typed(feature: &Value) -> FeatureState {
+    serde_json::from_value(feature.clone()).unwrap()
+}
+
+/// Every key held, with its id, sorted.
+fn held(repository: &FeatureRepository) -> Vec<(String, String)> {
+    let mut held: Vec<_> = repository.features().iter().map(|f| (f.key.clone(), f.id.clone())).collect();
+    held.sort();
+    held
+}
+
+fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+    expected.iter().map(|&(key, id)| (key.into(), id.into())).collect()
+}
+
+fn changed(keys: &[&str]) -> ProviderEvent {
+    ProviderEvent::ConfigurationChanged { flags_changed: keys.iter().map(|&key| key.into()).collect() }
+}
+
+#[tokio::test]
+async fn a_renamed_feature_moves_to_its_new_key() {
+    // FeatureHub gives a renamed feature no new version
+    for version in [1, 2] {
+        for single in [false, true] {
+            for deleted_as in ["always-wonder", "keep-silent"] {
+                let what = format!("version {version}, single {single}, deleted as {deleted_as}");
+                let mut before = named("1", "keep-silent", 1);
+                before["value"] = json!("uni");
+                let mut after = named("1", "always-wonder", version);
+                after["value"] = json!("uni");
+                let provider = holding(json!([before, named("9", "tofu", 1)])).await;
+                let mut events = provider.events();
+                let read = |key: &'static str| {
+                    let provider = provider.clone();
+                    async move {
+                        let context = EvaluationContext::default();
+                        provider.resolve_string_value(key, &context).await.ok().map(|found| found.value)
+                    }
+                };
+                assert_eq!(
+                    (read("keep-silent").await, read("always-wonder").await),
+                    (Some("uni".into()), None)
+                );
+
+                let repository = provider.repository();
+                for _ in 0..2 {
+                    if single {
+                        repository.apply_event("feature", &after.to_string());
+                    } else {
+                        let all = json!([after, named("9", "tofu", 1)]);
+                        repository.apply_event("features", &all.to_string());
+                    }
+                }
+                assert_eq!(
+                    (read("keep-silent").await, read("always-wonder").await),
+                    (None, Some("uni".into()))
+                );
+                assert_eq!(events.try_recv(), Ok(changed(&["always-wonder", "keep-silent"])), "{what}");
+                assert!(events.try_recv().is_err(), "once: {what}");
+
+                repository.apply_event("delete_feature", &json!({"id": "1", "key": deleted_as}).to_string());
+                assert_eq!(held(repository), pairs(&[("tofu", "9")]), "{what}");
+                assert_eq!(events.try_recv(), Ok(changed(&["always-wonder"])), "{what}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_late_update_from_before_a_rename_changes_nothing() {
+    let provider = holding(json!([named("1", "always-wonder", 2)])).await;
+    let mut events = provider.events();
+    let old = named("1", "keep-silent", 1);
+    provider.repository().apply_event("feature", &old.to_string());
+    // a store's set may be out of date too
+    provider.repository().set_features(vec![typed(&old)], Source::Store("juad"));
+    assert_eq!(held(provider.repository()), pairs(&[("always-wonder", "1")]));
+    assert!(events.try_recv().is_err());
+    // but FeatureHub's own set is the latest there is
+    provider.repository().set_features(vec![typed(&old)], Source::FeatureHub);
+    assert_eq!(held(provider.repository()), pairs(&[("keep-silent", "1")]));
+}
+
+#[tokio::test]
+async fn a_rename_to_a_key_in_use_or_one_that_is_used_again() {
+    let start = json!([named("1", "ling", 3), named("2", "orm", 3)]);
+    let single = |id: &'static str, key: &'static str, version| (true, vec![named(id, key, version)]);
+    for (what, (single, given), store, source) in [
+        // the feature that holds the new key is newer, so neither key changes
+        ("rejected", single("1", "orm", 1), &[("ling", "1"), ("orm", "2")][..], None),
+        ("older than the one there", single("1", "orm", 2), &[("ling", "1"), ("orm", "2")], None),
+        ("newer than both", single("1", "orm", 4), &[("orm", "1")], None),
+        (
+            "swapped",
+            (false, vec![named("1", "orm", 3), named("2", "ling", 3)]),
+            &[("ling", "2"), ("orm", "1")],
+            None,
+        ),
+        (
+            "the old key is another feature's now",
+            (false, vec![named("1", "kwong", 4), named("3", "ling", 1), named("2", "orm", 3)]),
+            &[("kwong", "1"), ("ling", "3"), ("orm", "2")],
+            None,
+        ),
+        (
+            "a set with an older version",
+            (false, vec![named("1", "kwong", 1), named("2", "orm", 3)]),
+            &[("ling", "1"), ("orm", "2")],
+            Some(&[("kwong", "1"), ("orm", "2")][..]),
+        ),
+    ] {
+        for from in [Source::FeatureHub, Source::Store("juad")] {
+            let repository = holding(start.clone()).await.repository().clone();
+            let given: Vec<_> = given.iter().map(typed).collect();
+            let from_store = from != Source::FeatureHub;
+            if single {
+                repository.set_feature(given[0].clone(), from);
+            } else {
+                repository.set_features(given, from);
+            }
+            let expected = if from_store { store } else { source.unwrap_or(store) };
+            assert_eq!(held(&repository), pairs(expected), "{what}, from a store: {from_store}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_late_delete_leaves_the_feature_made_again() {
+    let old = named("1", "ling-orm", 5);
+    let new = named("2", "ling-orm", 1);
+    for how in ["deleted", "left out", "replaced"] {
+        let repository = holding(json!([old])).await.repository().clone();
+        match how {
+            "deleted" => {
+                repository.apply_event("delete_feature", &old.to_string());
+                repository.apply_event("feature", &new.to_string());
+            }
+            "left out" => {
+                repository.apply_event("features", "[]");
+                repository.apply_event("feature", &new.to_string());
+            }
+            _ => {
+                repository.apply_event("features", &json!([new]).to_string());
+            }
+        }
+        repository.apply_event("delete_feature", &old.to_string());
+        assert_eq!(held(&repository), pairs(&[("ling-orm", "2")]), "{how}");
+        repository.apply_event("delete_feature", &new.to_string());
+        assert_eq!(held(&repository), [], "{how}");
+    }
+}
+
+#[tokio::test]
+async fn different_strategies_at_the_same_version_are_a_change() {
+    let with = |strategies: Value| {
+        let mut feature = named("1", "kwong-pastry", 1);
+        feature["strategies"] = strategies;
+        feature
+    };
+    let for_user = |name: &str| {
+        with(json!([{"id": name, "value": format!("for {name}"), "attributes": [
+            {"conditional": "EQUALS", "fieldName": "userkey", "type": "STRING", "values": [name]}
+        ]}]))
+    };
+    for single in [false, true] {
+        let provider = holding(json!([for_user("ling")])).await;
+        let mut events = provider.events();
+        let send = |feature: &Value| {
+            let (name, data) =
+                if single { ("feature", feature.clone()) } else { ("features", json!([feature])) };
+            provider.repository().apply_event(name, &data.to_string());
+        };
+        let read = |name: &'static str| {
+            let provider = provider.clone();
+            async move {
+                let context = EvaluationContext::default().with_targeting_key(name);
+                provider.resolve_string_value("kwong-pastry", &context).await.unwrap().value
+            }
+        };
+        assert_eq!(read("ling").await, "for ling");
+        send(&for_user("orm"));
+        assert_eq!((read("ling").await, read("orm").await), ("kwong-pastry 1".into(), "for orm".into()));
+        assert_eq!(events.try_recv(), Ok(changed(&["kwong-pastry"])));
+        send(&for_user("orm"));
+        assert!(events.try_recv().is_err(), "the same strategies");
+        // no strategies, however that is written
+        send(&with(json!([])));
+        assert_eq!(events.try_recv(), Ok(changed(&["kwong-pastry"])));
+        send(&with(Value::Null));
+        send(&named("1", "kwong-pastry", 1));
+        assert!(events.try_recv().is_err(), "none is none");
+    }
+}
+
+#[tokio::test]
+async fn a_new_id_alone_can_change_a_percentage() {
+    let with_id = |id: &str| {
+        json!([{"id": id, "key": "ling-orm", "version": 1, "type": "STRING", "value": "out",
+                "strategies": [{"id": "half", "value": "in", "percentage": 500_000}]}])
+    };
+    let provider = holding(with_id("1")).await;
+    let mut moved = 0;
+    for name in ["ling", "orm", "chago", "fiona", "uni", "tofu", "char-siu", "juad"] {
+        provider.repository().set_features(vec![typed(&with_id("1")[0])], Source::FeatureHub);
+        let context = EvaluationContext::default().with_targeting_key(name);
+        let before = provider.resolve_string_value("ling-orm", &context).await.unwrap().value;
+        let mut events = provider.events();
+        provider.repository().set_features(vec![typed(&with_id("2")[0])], Source::FeatureHub);
+        assert_eq!(events.try_recv(), Ok(changed(&["ling-orm"])));
+        let after = provider.resolve_string_value("ling-orm", &context).await.unwrap().value;
+        moved += usize::from(before != after);
+    }
+    assert!(moved > 0, "someone must fall on the other side");
+}

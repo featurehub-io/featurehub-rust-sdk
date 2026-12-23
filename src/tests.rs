@@ -2,7 +2,9 @@
 //!
 //! They are inside the crate to lower the limits an application cannot, so that they take seconds.
 
+mod contexts;
 mod provider;
+mod renames;
 mod server;
 mod snapshots;
 mod transports;
