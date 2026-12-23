@@ -40,8 +40,9 @@ pub(crate) trait Fetch: Send + Sync + 'static {
 enum Request {
     /// Whatever the age of the features.
     Forced,
-    /// Unless the source has sent the current context's features.
-    Context,
+    /// Unless the source has sent the current context's features, or a request for them has ended, even in failure,
+    /// since there had been this many ([`Schedule::ended`]).
+    Context { ended: u64 },
     /// Unless the features are fresh.
     IfStale,
 }
@@ -53,6 +54,8 @@ struct Schedule {
     stopped: bool,
     closed: bool,
     active_task: Option<AbortHandle>,
+    /// How many requests have ended, other than those whose context was replaced, and the last one's epoch.
+    ended: (u64, u64),
 }
 
 struct Poller {
@@ -64,7 +67,7 @@ struct Poller {
     schedule: Mutex<Schedule>,
     /// Held while a request is made: there is one at a time.
     in_flight: tokio::sync::Mutex<()>,
-    /// Changes when the transport is closed, which ends the requests made before.
+    /// Whether the transport is closed, which ends the requests made before.
     closed: watch::Sender<bool>,
 }
 
@@ -85,6 +88,7 @@ impl PollingTransport {
                 stopped: false,
                 closed: false,
                 active_task: None,
+                ended: (0, 0),
             }),
             in_flight: tokio::sync::Mutex::default(),
             closed: watch::Sender::new(false),
@@ -105,8 +109,9 @@ impl Poller {
     async fn request(&self, kind: Request) {
         let mut closed = self.closed.subscribe();
         tokio::select! {
+            biased; // one that was already closed makes no request
+            _ = closed.wait_for(|closed| *closed) => {}
             () = self.request_once(kind) => {}
-            _ = closed.changed() => {}
         }
     }
 
@@ -115,7 +120,10 @@ impl Poller {
         let status = self.repository.status();
         let unneeded = match kind {
             Request::Forced => false,
-            Request::Context => status.fetched,
+            Request::Context { ended } => {
+                let (count, epoch) = self.schedule().ended;
+                status.fetched || (count != ended && epoch == status.epoch)
+            }
             Request::IfStale => !self.is_stale(),
         };
         if status.stopped() {
@@ -144,6 +152,9 @@ impl Poller {
         };
 
         let mut schedule = self.schedule();
+        if !matches!(result, Ok(Fetched::Superseded)) {
+            schedule.ended = (schedule.ended.0 + 1, context.epoch);
+        }
         match result {
             Ok(Fetched::Features { server_interval }) => {
                 if !self.configured.is_zero() {
@@ -162,9 +173,11 @@ impl Poller {
     }
 
     /// Each wait begins when the last poll ended, so a slow server is never polled faster than the interval.
-    async fn poll_actively(&self) {
+    async fn poll_actively(&self, first: Request) {
+        let mut request = first;
         loop {
-            self.request(Request::Forced).await;
+            self.request(request).await;
+            request = Request::Forced;
             let interval = {
                 let schedule = self.schedule();
                 if schedule.stopped || self.configured.is_zero() {
@@ -185,18 +198,21 @@ impl Transport for PollingTransport {
         if schedule.closed {
             return;
         }
+        // a context's request may have been made already, or be under way
+        let first = Request::Context { ended: schedule.ended.0 };
         if poller.passive {
-            tokio::spawn(async move { poller.request(Request::Forced).await });
+            tokio::spawn(async move { poller.request(first).await });
         } else {
-            let task = tokio::spawn(async move { poller.poll_actively().await });
+            let task = tokio::spawn(async move { poller.poll_actively(first).await });
             schedule.active_task = Some(task.abort_handle());
         }
     }
 
     async fn context_changed(&self) {
         let poller = self.0.clone();
+        let request = Request::Context { ended: poller.schedule().ended.0 };
         // on a task of its own, so that it carries on if the caller stops waiting
-        let _ = tokio::spawn(async move { poller.request(Request::Context).await }).await;
+        let _ = tokio::spawn(async move { poller.request(request).await }).await;
     }
 
     async fn refresh_if_stale(&self) {

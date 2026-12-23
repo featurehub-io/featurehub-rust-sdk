@@ -216,3 +216,15 @@ fn an_invalid_address_block_contains_nothing_and_rules_nothing_out() {
         }
     }
 }
+
+#[test]
+fn an_invalid_pattern_does_not_stop_the_others_matching() {
+    for (values, supplied, expected) in
+        [(["a++", "^orm$"], "orm", true), (["(", "^orm$"], "orm", true), (["[z-a]", "^orm$"], "ling", false)]
+    {
+        for values in [values, [values[1], values[0]]] {
+            let matched = matches_one("STRING", "REGEX", &json!(values), &json!(supplied));
+            assert_eq!(matched, expected, "{values:?} {supplied}");
+        }
+    }
+}

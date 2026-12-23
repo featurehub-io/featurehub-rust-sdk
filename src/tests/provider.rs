@@ -271,6 +271,278 @@ async fn asking_for_a_context_twice_waits_for_the_one_request() {
     assert_eq!(server.count(), 2);
 }
 
+#[tokio::test]
+async fn passive_reads_ask_again_after_a_context_changes_request_failed() {
+    let server = Server::start(|asked| match asked.number {
+        2 => Answer::status(503),
+        _ => evaluated(asked),
+    })
+    .await;
+    let builder = edge(&server, SERVER_KEY).mode(ConnectMode::PassivePolling).poll_interval(millis(300));
+    let provider = initialised(builder.wait_for_ready(millis(100))).await;
+    assert_eq!(read(&provider, "orm").await, Err(EvaluationErrorCode::ProviderNotReady));
+    assert_eq!(read(&provider, "orm").await, Err(EvaluationErrorCode::ProviderNotReady));
+    assert_eq!(server.count(), 2, "once an interval");
+    tokio::time::sleep(millis(350)).await;
+    // a flag that is not there asks too
+    let _ = provider.resolve_string_value("no such dish", &user("orm")).await;
+    assert_eq!(server.count(), 3);
+    assert_eq!(read(&provider, "orm").await, Ok("for orm".into()));
+    assert_eq!(server.count(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn starting_many_times_at_once_opens_one_connection() {
+    for mode in [ConnectMode::Streaming, ConnectMode::ActivePolling, ConnectMode::PassivePolling] {
+        let server = Server::start(|asked| {
+            if asked.path.starts_with("/features/") {
+                let features = json!([string("dish", 1, "tofu")]);
+                Answer::events(vec![(Duration::ZERO, event("features", None, &features))], true)
+            } else {
+                evaluated(asked)
+            }
+        })
+        .await;
+        let builder = edge(&server, CLIENT_KEY).mode(mode);
+        let builder = if mode == ConnectMode::Streaming {
+            builder
+        } else {
+            builder.poll_interval(Duration::from_secs(60))
+        };
+        let provider = builder.build().unwrap();
+        let starts = (0..20).map(|_| {
+            let mut provider = provider.clone();
+            tokio::spawn(async move { provider.initialize(&EvaluationContext::default()).await })
+        });
+        futures_util::future::join_all(starts).await;
+        tokio::time::sleep(millis(100)).await;
+        assert_eq!(server.count(), 1, "{mode:?}");
+    }
+}
+
+#[tokio::test]
+async fn connecting_after_a_context_changes_request_makes_no_other() {
+    for mode in [ConnectMode::ActivePolling, ConnectMode::PassivePolling] {
+        let server = Server::start(evaluated).await;
+        let builder = edge(&server, SERVER_KEY).mode(mode).poll_interval(millis(400));
+        let mut provider = builder.build().unwrap();
+        provider.set_context(&user("orm")).await.unwrap();
+        provider.initialize(&user("orm")).await;
+        assert_eq!(read(&provider, "orm").await, Ok("for orm".into()));
+        tokio::time::sleep(millis(100)).await;
+        assert_eq!(server.count(), 1, "{mode:?}");
+        if mode == ConnectMode::ActivePolling {
+            server.wait_for(2).await; // it still polls
+        }
+    }
+}
+
+#[tokio::test]
+async fn connecting_with_another_context_fetches_its_features() {
+    for first in [user("orm"), EvaluationContext::default()] {
+        let server =
+            Server::start(|asked| evaluated(asked).after(millis(if asked.number == 2 { 100 } else { 0 })))
+                .await;
+        let mut provider = once(&server, SERVER_KEY).build().unwrap();
+        provider.set_context(&first).await.unwrap();
+        provider.initialize(&user("ling")).await;
+        assert_eq!(read(&provider, "ling").await, Ok("for ling".into()));
+        assert_eq!(server.count(), 2);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn connecting_while_the_context_changes_asks_once_for_each() {
+    for attempt in 0..200u64 {
+        let mode = [ConnectMode::ActivePolling, ConnectMode::PassivePolling][attempt as usize % 2];
+        let fails = attempt % 5 == 4;
+        let server = Server::start(move |asked| {
+            let answer = if fails { Answer::status(503) } else { evaluated(asked) };
+            // connecting after a request has failed is another try, so a failure comes when both are under way
+            answer.after(millis(if fails { 25 } else { attempt % 3 }))
+        })
+        .await;
+        let builder = edge(&server, SERVER_KEY).mode(mode).poll_interval(Duration::from_secs(60));
+        let provider = builder.wait_for_ready(millis(if fails { 50 } else { 5000 })).build().unwrap();
+        // either may be first
+        let delay = move |first: bool| Duration::from_micros(if first { 0 } else { attempt / 4 % 10 * 200 });
+        let connect_first = attempt / 2 % 2 == 0;
+        let (mut connecting, changing) = (provider.clone(), provider.clone());
+        let connect = tokio::spawn(async move {
+            tokio::time::sleep(delay(connect_first)).await;
+            connecting.initialize(&user("ling")).await;
+        });
+        let change = tokio::spawn(async move {
+            tokio::time::sleep(delay(!connect_first)).await;
+            changing.set_context(&user("orm")).await.is_ok()
+        });
+        let (connected, changed) = tokio::join!(connect, change);
+        connected.unwrap();
+        let changed = changed.unwrap();
+        tokio::time::sleep(millis(10)).await;
+        let asked = server.asked();
+        for name in ["ling", "orm"] {
+            let header = format!("userkey={name}");
+            let count = asked.iter().filter(|asked| asked.header("x-featurehub") == Some(&header)).count();
+            assert!(count <= 1, "attempt {attempt}, {mode:?}, fails: {fails}: {count} requests for {name}");
+        }
+        assert!(asked.iter().all(|asked| asked.header("x-featurehub").is_some()), "attempt {attempt}");
+        if !fails {
+            assert!(changed, "attempt {attempt}: orm's features never came");
+            assert_eq!(read(&provider, "orm").await, Ok("for orm".into()), "attempt {attempt}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn context_changes_in_quick_succession_share_the_last_ones_request() {
+    for fails in [false, true] {
+        let server = Server::start(move |asked| {
+            let answer = if fails && asked.number > 1 { Answer::status(503) } else { evaluated(asked) };
+            answer.after(millis(20))
+        })
+        .await;
+        let provider = initialised(once(&server, SERVER_KEY)).await;
+        let transport = provider.transport().unwrap();
+        let changes = ["ling", "fiona", "orm"].map(|name| {
+            let attributes = [("userkey".to_owned(), vec![name.to_owned()])].into();
+            assert!(provider.repository().change_context(&format!("userkey={name}"), attributes));
+            let transport = transport.clone();
+            async move { transport.context_changed().await }
+        });
+        futures_util::future::join_all(changes).await;
+        tokio::time::sleep(millis(100)).await;
+        let headers: Vec<_> = server.asked()[1..]
+            .iter()
+            .map(|asked| asked.header("x-featurehub").unwrap().to_owned())
+            .collect();
+        assert_eq!(headers, ["userkey=orm"], "fails: {fails}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reads_for_two_contexts_at_once_never_get_each_others_values() {
+    let server = Server::start(evaluated).await;
+    let provider = initialised(once(&server, SERVER_KEY)).await;
+    let until = Instant::now() + millis(500);
+    // threads of their own: a task that never has to wait would keep a runtime's from the others
+    let readers = (0..16).map(|n| {
+        let (provider, name) = (provider.clone(), ["ling", "orm"][n % 2]);
+        let runtime = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            let mut reads = 0;
+            while Instant::now() < until {
+                assert_eq!(runtime.block_on(read(&provider, name)), Ok(format!("for {name}")));
+                reads += 1;
+            }
+            reads
+        })
+    });
+    let reads: Vec<usize> =
+        futures_util::future::join_all(readers).await.into_iter().map(|reads| reads.unwrap()).collect();
+    println!("{reads:?} reads, {} requests", server.count());
+    assert!(reads.iter().all(|reads| *reads > 1) && server.count() > 20, "the contexts must have alternated");
+}
+
+#[test]
+fn held_features_are_only_ever_those_of_the_context_they_came_for() {
+    let (ling, orm) = ("userkey=ling", "userkey=orm");
+    let repository = crate::repository::FeatureRepository::new();
+    let give = |value| repository.set_features(vec![feature("id", 1, value)], Source::FeatureHub);
+    let dish = |header| Some(repository.view_for(header)?["ling-orm"].value.clone());
+
+    repository.change_context(ling, Default::default());
+    give("mango");
+    let lings = repository.view_for(ling).unwrap();
+    repository.change_context(orm, Default::default());
+    give("tofu");
+    assert_eq!(lings["ling-orm"].value, "mango", "a set that is being read does not change");
+    assert_eq!((dish(ling), dish(orm)), (None, Some(json!("tofu"))));
+
+    // the source stops just after the context changes, so the last one's features are all there will be
+    repository.change_context(ling, Default::default());
+    repository.connection_failed();
+    assert_eq!((dish(ling), dish(orm)), (None, Some(json!("tofu"))));
+}
+
+#[tokio::test]
+async fn callers_for_one_context_share_its_failed_request() {
+    // without a store they take turns; with one, its features are held, so they do not wait
+    for stored in [false, true] {
+        let server = Server::start(|asked| {
+            if asked.number == 1 {
+                evaluated(asked)
+            } else {
+                Answer::status(503).after(millis(150))
+            }
+        })
+        .await;
+        let provider = initialised(once(&server, SERVER_KEY).wait_for_ready(millis(300))).await;
+        if stored {
+            assert_eq!(read(&provider, "orm").await, Err(EvaluationErrorCode::ProviderNotReady));
+            let features = json!([string("dish", 1, "tofu")]);
+            let features = serde_json::from_value(features).unwrap();
+            provider.repository().set_features(features, Source::Store("shelf"));
+        }
+        let before = server.count();
+        let asks = (0..20).map(|n| {
+            let provider = &provider;
+            async move {
+                tokio::time::sleep(millis(n * 5)).await;
+                provider.set_context(&user("orm")).await.map_err(|error| error.code)
+            }
+        });
+        let results = futures_util::future::join_all(asks).await;
+        let expected = if stored { Ok(()) } else { Err(EvaluationErrorCode::ProviderNotReady) };
+        assert!(results.iter().all(|result| *result == expected), "{results:?}");
+        tokio::time::sleep(millis(400)).await;
+        assert_eq!(server.count() - before, 1, "stored: {stored}");
+
+        // one that asks later makes a new request
+        let _ = provider.set_context(&user("orm")).await;
+        server.wait_for(before + 2).await;
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_requested_after_closing() {
+    let server =
+        Server::start(|asked| if asked.number == 1 { evaluated(asked) } else { Answer::never() }).await;
+    let provider = initialised(once(&server, SERVER_KEY).wait_for_ready(millis(400))).await;
+    let later = |after: u64, name: &'static str| {
+        let provider = &provider;
+        async move {
+            tokio::time::sleep(millis(after)).await;
+            read(provider, name).await
+        }
+    };
+    let close = async {
+        tokio::time::sleep(millis(200)).await;
+        provider.close();
+    };
+    // fiona's waits for its turn behind orm's
+    let (orm, fiona, ()) = tokio::join!(later(0, "orm"), later(100, "fiona"), close);
+    assert_eq!(
+        (orm, fiona),
+        (Err(EvaluationErrorCode::ProviderNotReady), Err(EvaluationErrorCode::ProviderNotReady))
+    );
+    assert_eq!(read(&provider, "uni").await, Err(EvaluationErrorCode::ProviderNotReady));
+    tokio::time::sleep(millis(100)).await;
+    assert_eq!(server.count(), 2);
+
+    // closed before the first request's task has run
+    let server = Server::start(evaluated).await;
+    for mode in [ConnectMode::ActivePolling, ConnectMode::PassivePolling] {
+        let provider = edge(&server, CLIENT_KEY).mode(mode).poll_interval(millis(20)).build().unwrap();
+        let transport = provider.transport().unwrap();
+        transport.start().await;
+        provider.close();
+        transport.refresh_if_stale().await;
+    }
+    tokio::time::sleep(millis(100)).await;
+    assert_eq!(server.count(), 0);
+}
+
 /// Holds nothing, and counts how often it is closed.
 struct EmptyShelf(Arc<AtomicUsize>);
 
