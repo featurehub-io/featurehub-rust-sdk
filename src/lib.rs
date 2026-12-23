@@ -32,7 +32,9 @@ pub use context::{list, InvalidContext};
 pub use interceptor::ValueInterceptor;
 pub use model::{FeatureState, FeatureType, RolloutStrategy, StrategyAttribute};
 pub use provider::{FeatureHubProvider, ProviderEvent};
-pub use repository::{FeatureRepository, Readiness, RepositoryEvent, RepositorySubscription, Source};
+pub use repository::{
+    ContextReceiver, FeatureRepository, Readiness, RepositoryEvent, RepositorySubscription, Source,
+};
 pub use resolution::{DISABLED, PROVIDER_FATAL};
 pub use snapshot::{FeatureSnapshot, SnapshotError, SnapshotResponse};
 pub use store::{FeatureStore, StoreTarget};

@@ -144,7 +144,9 @@ The interval must be at least 5 seconds, or zero to fetch the features once and 
 different interval for an environment.
 
 `header` adds a header to every request, and `http_client` uses a `reqwest::Client` of your own, with a proxy for
-instance. `reconnect_policy` sets how long streaming waits between attempts to reconnect.
+instance. Do not set `x-featurehub`, `If-None-Match` or `Last-Event-ID` as default headers of that client: they belong
+to the SDK, which cannot remove them from it. `reconnect_policy` sets how long streaming waits between attempts to
+reconnect.
 
 ### Environment variables
 
@@ -310,7 +312,9 @@ if result.outcome == UpdateOutcome::Forbidden {
 Extending it
 ------------
 
-* `transport` replaces how features are fetched: implement `Transport` and fill the `FeatureRepository` it is given.
+* `transport` replaces how features are fetched: implement `Transport` and fill the `FeatureRepository` it is given. If
+  your source is sent the evaluation context, take a `receiver()` from the repository for each request, and fill it
+  through that: it ignores features that arrive after the context has changed.
 * `store` adds a `FeatureStore`, which supplies features from elsewhere and can keep a copy of those that arrive.
 
 What it does not do

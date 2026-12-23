@@ -341,8 +341,10 @@ impl Fetch for EdgeFetch {
             200 | 236 => {}
             304 if conditional => return Ok(Fetched::Unchanged),
             400..=499 => {
+                if !repository.connection_failed_at(Some(context.epoch)) {
+                    return Ok(Fetched::Superseded);
+                }
                 log::error!("FeatureHub rejected the request for features ({status}): check the API key");
-                repository.connection_failed();
                 return Ok(Fetched::Stopped);
             }
             _ => return Err(format!("FeatureHub answered {status}")),
@@ -358,8 +360,8 @@ impl Fetch for EdgeFetch {
         }
         store_etag(&self.etag, context.epoch, etag);
         if status == StatusCode::from_u16(236).unwrap_or_default() {
-            repository.mark_environment_stale();
-            return Ok(Fetched::Stopped);
+            let stopped = repository.mark_environment_stale_at(Some(context.epoch));
+            return Ok(if stopped { Fetched::Stopped } else { Fetched::Superseded });
         }
         Ok(Fetched::Features { server_interval: self.server_interval(environments) })
     }
