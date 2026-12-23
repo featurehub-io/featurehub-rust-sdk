@@ -116,7 +116,7 @@ fn regex_vectors() {
 }
 
 #[test]
-fn regexes_see_utf_16_units() {
+fn regexes_are_javascripts() {
     // each result is JavaScript's
     for (pattern, supplied, expected) in [
         ("^.$", "🍍", false),
@@ -130,6 +130,16 @@ fn regexes_see_utf_16_units() {
         ("^หลิง+", "หลิงงง", true),
         ("^鄺玲{2}$", "鄺玲玲", true),
         ("(?<ling>玲)\\k<ling>", "鄺玲玲", true),
+        (r"^(?<a>x)\k<a>$", "xx", true),
+        (r"^\x$", "x", true),
+        (r"^\x4$", "x4", true),
+        (r"^\x41$", "A", true),
+        (r"^\u$", "u", true),
+        (r"^\u12$", "u12", true),
+        (r"^\u{2}$", "uu", true),
+        (r"^\u0041$", "A", true),
+        (r"^[\u{2}]$", "2", true),
+        (r"^\\u{2}$", r"\uu", true),
     ] {
         assert_eq!(
             matches_one("STRING", "REGEX", &json!([pattern]), &json!(supplied)),
