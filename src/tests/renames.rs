@@ -1,5 +1,7 @@
 //! Features that change their key, their id or only their strategies (featurehub-protocol.yaml `repository`).
 
+use std::sync::Arc;
+
 use open_feature::provider::FeatureProvider;
 use open_feature::EvaluationContext;
 use serde_json::{json, Value};
@@ -124,9 +126,10 @@ async fn a_rename_to_a_key_in_use_or_one_that_is_used_again() {
         ("newer than both", single("1", "orm", 4), &[("orm", "1")], None),
         (
             "swapped",
+            // from a store, at the same versions, this is from before the features got the keys they have
             (false, vec![named("1", "orm", 3), named("2", "ling", 3)]),
-            &[("ling", "2"), ("orm", "1")],
-            None,
+            &[("ling", "1"), ("orm", "2")],
+            Some(&[("ling", "2"), ("orm", "1")][..]),
         ),
         (
             "the old key is another feature's now",
@@ -243,4 +246,96 @@ async fn a_new_id_alone_can_change_a_percentage() {
         moved += usize::from(before != after);
     }
     assert!(moved > 0, "someone must fall on the other side");
+}
+
+/// FeatureHub renames a feature, and changes its type, without a new version, so a store can have the copy from before
+/// (conformance `renamed-feature-store`).
+#[tokio::test]
+async fn a_stores_old_copy_does_not_undo_a_rename_or_a_change_of_type() {
+    let store = || Source::Store("juad");
+    let give = |repository: &FeatureRepository, single: bool, feature: &Value| {
+        if single {
+            repository.set_feature(typed(feature), store());
+        } else {
+            repository.set_features(vec![typed(feature)], store());
+        }
+    };
+    let current = named("1", "always-wonder", 1);
+    let mut other_type = named("1", "always-wonder", 1);
+    other_type["type"] = json!("NUMBER");
+    other_type["value"] = json!(7);
+
+    for single in [false, true] {
+        for old in [&named("1", "keep-silent", 1), &other_type] {
+            let provider = holding(json!([current])).await;
+            let (repository, mut events) = (provider.repository(), provider.events());
+            give(repository, single, old);
+            assert_eq!(repository.features(), [Arc::new(typed(&current))], "single {single}: {old}");
+            assert!(events.try_recv().is_err(), "single {single}: {old}");
+
+            give(repository, single, &named("1", "kwong-pastry", 2));
+            assert_eq!(held(repository), pairs(&[("kwong-pastry", "1")]), "a newer version is applied");
+            assert_eq!(events.try_recv(), Ok(changed(&["always-wonder", "kwong-pastry"])));
+        }
+    }
+
+    // before FeatureHub's own features, the store's are as good as any; then FeatureHub's rename them
+    let repository = FeatureRepository::new();
+    give(&repository, false, &named("1", "tofu", 1));
+    give(&repository, false, &named("1", "keep-silent", 1));
+    assert_eq!(held(&repository), pairs(&[("keep-silent", "1")]));
+    repository.set_features(vec![typed(&current)], Source::FeatureHub);
+    assert_eq!(held(&repository), pairs(&[("always-wonder", "1")]));
+}
+
+#[tokio::test]
+async fn a_renamed_feature_keeps_its_key_when_a_store_has_another_with_it() {
+    let current = named("1", "always-wonder", 1);
+    let stale = named("1", "keep-silent", 1);
+    for version in [1, 5] {
+        let deleted = named("2", "always-wonder", version);
+        for set in [[&stale, &deleted], [&deleted, &stale]] {
+            let provider = holding(json!([current])).await;
+            let mut events = provider.events();
+            let set: Vec<_> = set.into_iter().map(typed).collect();
+            provider.repository().set_features(set, Source::Store("juad"));
+            assert_eq!(provider.repository().features(), [Arc::new(typed(&current))], "version {version}");
+            assert!(events.try_recv().is_err(), "version {version}");
+        }
+    }
+
+    // the old key is free for a feature made since, wherever the store has it
+    let made_since = named("3", "keep-silent", 1);
+    for set in [[&stale, &made_since], [&made_since, &stale]] {
+        let provider = holding(json!([current])).await;
+        let set: Vec<_> = set.into_iter().map(typed).collect();
+        provider.repository().set_features(set, Source::Store("juad"));
+        assert_eq!(held(provider.repository()), pairs(&[("always-wonder", "1"), ("keep-silent", "3")]));
+    }
+}
+
+/// While a new context's features are awaited, the ones held are the last context's: a store's set must not make them
+/// the new one's, renamed or not.
+#[test]
+fn a_kept_feature_is_never_another_contexts() {
+    let repository = FeatureRepository::new();
+    repository.change_context("userkey=ling", Default::default());
+    repository.set_features(vec![typed(&named("1", "always-wonder", 1))], Source::FeatureHub);
+    repository.change_context("userkey=orm", Default::default());
+    repository.set_features(vec![typed(&named("1", "keep-silent", 1))], Source::Store("juad"));
+    let features = repository.view_for("userkey=orm").unwrap();
+    assert_eq!(features.keys().collect::<Vec<_>>(), ["keep-silent"]);
+}
+
+#[tokio::test]
+async fn a_rename_that_is_refused_does_not_free_its_old_key() {
+    // the store has not heard of the newest "orm", so "ling" cannot take its key, and nor can "uni" take ling's
+    let start = json!([named("1", "ling", 3), named("2", "orm", 9), named("3", "uni", 1)]);
+    let given = [named("1", "orm", 4), named("3", "ling", 2)];
+    for set in [[&given[0], &given[1]], [&given[1], &given[0]]] {
+        let provider = holding(start.clone()).await;
+        let set: Vec<_> = set.into_iter().map(typed).collect();
+        provider.repository().set_features(set, Source::Store("juad"));
+        assert_eq!(held(provider.repository()), pairs(&[("ling", "1"), ("orm", "2"), ("uni", "3")]));
+    }
 }
