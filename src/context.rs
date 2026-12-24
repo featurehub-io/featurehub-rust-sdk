@@ -150,6 +150,11 @@ impl FeatureContext {
         self.0.get(name)
     }
 
+    /// Who it is for; `None` for nobody in particular.
+    pub(crate) fn user(&self) -> Option<String> {
+        self.get("userkey").map(Attribute::joined).filter(|key| !key.is_empty())
+    }
+
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&String, &Attribute)> {
         self.0.iter()
     }

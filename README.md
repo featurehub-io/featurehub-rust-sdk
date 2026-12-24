@@ -70,8 +70,12 @@ context for each call.
 
 That user's own attributes may change, such as their plan. Resolving a flag with the changed context, or calling
 `provider.set_context` with it, fetches the features again, and every other call waits meanwhile. If they do not arrive
-within `wait_for_ready`, the result is a `ProviderNotReady` error. For another user, close the provider and create a new
-one.
+within `wait_for_ready`, the result is a `ProviderNotReady` error.
+
+The provider refuses any other user. **Give the user's targeting key each time you resolve a flag**: the first one is the
+provider's user, and a context with a different one gets an `InvalidContext` error, without a request. A flag resolved
+with no targeting key is for an anonymous user, so if that happens first, at startup say, the real user is refused
+afterwards. Signing in or out is a change of user too. For another user, close the provider and create a new one.
 
 Reading features
 ----------------

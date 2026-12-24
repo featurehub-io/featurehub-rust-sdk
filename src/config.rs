@@ -126,7 +126,7 @@ impl FeatureHubProviderBuilder {
     /// server that acts for many users needs, with a context for each call.
     ///
     /// FeatureHub evaluates them for a server-evaluated key, which is for one user, one provider and one context,
-    /// never more. For another user, close the provider and create a new one.
+    /// never more. Another user's context is refused with `InvalidContext`: close the provider and create a new one.
     pub fn api_key(mut self, api_key: impl Into<String>) -> Self {
         self.api_key = Some(api_key.into());
         self
@@ -144,6 +144,7 @@ impl FeatureHubProviderBuilder {
     /// which decides this itself.
     ///
     /// A provider that sends the context is for one user and one context, never more, as with a server-evaluated key.
+    /// Another user's context is refused.
     pub fn send_context(mut self, send_context: bool) -> Self {
         self.send_context = send_context;
         self
