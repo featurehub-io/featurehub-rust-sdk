@@ -108,6 +108,8 @@ struct Inner {
     _subscription: RepositorySubscription,
     started: AtomicBool,
     closed: AtomicBool,
+    /// The one user of a source that is sent the context, once it is known: their key, or none if they have none.
+    user: Mutex<Option<Option<String>>>,
     /// Held by the resolution that is changing the context, or waiting for its features.
     turn: tokio::sync::Mutex<()>,
     /// How many times the transport has finished asking for a context's features, whether or not it got them.
@@ -184,6 +186,7 @@ impl FeatureHubProvider {
             _subscription: subscription,
             started: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            user: Mutex::default(),
             turn: tokio::sync::Mutex::default(),
             answered: Arc::default(),
         }))
@@ -219,9 +222,10 @@ impl FeatureHubProvider {
     /// Fetches the features again when the user's own attributes have changed, with a server-evaluated API key, and
     /// waits until they arrive.
     ///
-    /// Such a key is for one user, one provider and one context, never more. Do not use this to change to another user:
-    /// [close](Self::close) the provider and create a new one. A server that handles many users needs a client-evaluated
-    /// key, with a context for each call.
+    /// Such a key is for one user, one provider and one context, never more. A context with another targeting key, or
+    /// with none if the user has one, is refused with `InvalidContext`: for another user, [close](Self::close) the
+    /// provider and create a new one. A server that handles many users needs a client-evaluated key, with a context for
+    /// each call.
     ///
     /// Resolving a flag with the changed context does this by itself. Unlike that, this asks FeatureHub again if an
     /// earlier request for the same context failed. Where strategies are evaluated in this process there is nothing to
@@ -233,6 +237,7 @@ impl FeatureHubProvider {
             return Err(shut_down());
         }
         if self.0.config.sends_context {
+            self.check_user(&context)?;
             self.await_context(&context, self.deadline(), true).await?;
         }
         Ok(())
@@ -306,16 +311,35 @@ impl FeatureHubProvider {
         Instant::now() + self.0.config.wait_for_ready
     }
 
+    /// A source that is sent the context is for one user (`one_user`): the first there is. Anybody else is refused.
+    fn check_user(&self, context: &FeatureContext) -> EvaluationResult<()> {
+        let mut user = self.0.user.lock().unwrap_or_else(PoisonError::into_inner);
+        if *user.get_or_insert_with(|| context.user()) == context.user() {
+            return Ok(());
+        }
+        // neither key is in the message, as it may be logged
+        let message = "a provider that sends the evaluation context, as with a server-evaluated API key, is for one \
+                       user, and this context is not that user's: close this provider and create a new one for \
+                       another user";
+        Err(failure(EvaluationErrorCode::InvalidContext, message))
+    }
+
     async fn connect(&self, context: &EvaluationContext) {
         let deadline = self.deadline();
         let Config { repository, transport, stores, .. } = &self.0.config;
         if !self.0.started.swap(true, Ordering::SeqCst) {
             if self.0.config.sends_context {
                 match FeatureContext::from_open_feature(context) {
-                    Ok(context) => {
-                        let wire = context.wire();
-                        repository.start_context(&header_of(&wire), wire);
-                    }
+                    // with no key, it is not known yet whose it is
+                    Ok(context) => match context.user().map_or(Ok(()), |_| self.check_user(&context)) {
+                        Ok(()) => {
+                            let wire = context.wire();
+                            repository.start_context(&header_of(&wire), wire);
+                        }
+                        Err(_) => log::error!(
+                            "the global evaluation context is not used: this provider already has another user"
+                        ),
+                    },
                     Err(error) => log::warn!("the global evaluation context is not used: {error}"),
                 }
             }
@@ -437,6 +461,11 @@ impl FeatureHubProvider {
         }
         let deadline = self.deadline();
         let Config { repository, transport, sends_context, interceptors, .. } = &self.0.config;
+        let context = FeatureContext::from_open_feature(context)
+            .map_err(|error| failure(EvaluationErrorCode::InvalidContext, error.to_string()));
+        if let (true, Ok(context)) = (*sends_context, &context) {
+            self.check_user(context)?; // before anything is asked for
+        }
         if let Some(transport) = transport {
             let _ = timeout_at(deadline, transport.refresh_if_stale()).await;
         }
@@ -450,8 +479,7 @@ impl FeatureHubProvider {
                 failure(EvaluationErrorCode::ProviderNotReady, "no features have arrived yet")
             });
         }
-        let context = FeatureContext::from_open_feature(context)
-            .map_err(|error| failure(EvaluationErrorCode::InvalidContext, error.to_string()))?;
+        let context = context?;
         let features = if *sends_context {
             self.await_context(&context, deadline, false).await?
         } else {
