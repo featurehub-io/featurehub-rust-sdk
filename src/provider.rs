@@ -18,7 +18,9 @@ use crate::repository::{
 };
 use crate::resolution::{evaluate, failure, resolve, Kind, PROVIDER_FATAL};
 use crate::snapshot::{context_of_query, plain, FeatureSnapshot, Form, SnapshotError, SnapshotResponse};
-use crate::store::StoreTarget;
+use crate::store::{FeatureStore, StoreTarget};
+use crate::transport::polling::PollingTransport;
+use crate::transport::Transport;
 use crate::usage;
 
 /// How many events a slow receiver can fall behind by.
@@ -30,9 +32,9 @@ const EVENT_CAPACITY: usize = 256;
 pub enum ProviderEvent {
     /// The provider has features.
     Ready,
-    /// The provider did not get features in time, or was rejected.
+    /// The provider did not get features in time, its only request failed, or it was rejected.
     Error {
-        /// Whether it was rejected, and so will never have any.
+        /// Whether it never will, as it was rejected, or was closed before it was initialised.
         fatal: bool,
         /// What went wrong.
         message: String,
@@ -62,6 +64,8 @@ struct Emitted {
     fatal: bool,
     /// The provider is closed: nothing is emitted after.
     closed: bool,
+    /// The provider was initialised after it was closed, which is an error.
+    refused: bool,
 }
 
 impl Events {
@@ -119,8 +123,56 @@ struct Inner {
     user: Mutex<Option<Option<String>>>,
     /// Held by the resolution that is changing the context, or waiting for its features.
     turn: tokio::sync::Mutex<()>,
-    /// How many times the transport has finished asking for a context's features, whether or not it got them.
-    answered: Arc<AtomicU64>,
+    /// How many times the transport has been asked for a context's features.
+    asked: AtomicU64,
+    /// How many times it has finished asking for them, whether or not it got them.
+    answered: Arc<watch::Sender<u64>>,
+    attached: Arc<Mutex<Attached>>,
+}
+
+/// The stores that attached, and so are the provider's to close.
+#[derive(Default)]
+struct Attached {
+    stores: Vec<Arc<dyn FeatureStore>>,
+    closed: bool,
+}
+
+impl Attached {
+    /// Closes them, and any that attaches later.
+    fn close(attached: &Mutex<Self>) {
+        let stores = {
+            let mut attached = attached.lock().unwrap_or_else(PoisonError::into_inner);
+            attached.closed = true;
+            std::mem::take(&mut attached.stores)
+        };
+        for store in stores {
+            store.close();
+        }
+    }
+
+    fn add(attached: &Mutex<Self>, store: &Arc<dyn FeatureStore>) {
+        let mut attached = attached.lock().unwrap_or_else(PoisonError::into_inner);
+        if attached.closed {
+            drop(attached);
+            store.close();
+        } else {
+            attached.stores.push(store.clone());
+        }
+    }
+}
+
+/// Marks the provider as initialised when the wait for it ends, also if the application stopped waiting: features can
+/// still arrive.
+struct Initialising<'p>(&'p FeatureHubProvider);
+
+impl Drop for Initialising<'_> {
+    fn drop(&mut self) {
+        let mut emitted = self.0 .0.events.emitted();
+        if !emitted.closed {
+            emitted.initialised = true;
+            self.0 .0.events.follow(&mut emitted, self.0.repository().status());
+        }
+    }
 }
 
 impl Inner {
@@ -132,9 +184,7 @@ impl Inner {
         if let Some(transport) = &self.config.transport {
             transport.close();
         }
-        for store in &self.config.stores {
-            store.close();
-        }
+        Attached::close(&self.attached);
     }
 }
 
@@ -196,7 +246,9 @@ impl FeatureHubProvider {
             closed: watch::Sender::new(false),
             user: Mutex::default(),
             turn: tokio::sync::Mutex::default(),
-            answered: Arc::default(),
+            asked: AtomicU64::new(0),
+            answered: Arc::new(watch::Sender::new(0)),
+            attached: Arc::default(),
         }))
     }
 
@@ -210,7 +262,7 @@ impl FeatureHubProvider {
         self.0.events.sender.subscribe()
     }
 
-    /// Closes the connection and the stores. The provider cannot be used again.
+    /// Closes the connection and the stores. The provider cannot be used again, nor initialised: create a new one.
     ///
     /// OpenFeature's Rust SDK does not shut a provider down: it only drops it.
     pub fn close(&self) {
@@ -344,7 +396,8 @@ impl FeatureHubProvider {
 
     async fn connect(&self, context: &EvaluationContext) {
         let deadline = self.deadline();
-        let Config { repository, transport, stores, .. } = &self.0.config;
+        let Config { repository, polling, .. } = &self.0.config;
+        let _initialising = Initialising(self);
         if !self.0.started.swap(true, Ordering::SeqCst) {
             if self.0.config.sends_context {
                 match FeatureContext::from_open_feature(context) {
@@ -361,23 +414,10 @@ impl FeatureHubProvider {
                     Err(error) => log::warn!("the global evaluation context is not used: {error}"),
                 }
             }
-            let target = StoreTarget {
-                repository: repository.clone(),
-                host: self.0.config.host.clone(),
-                api_key: self.0.config.api_key.clone(),
-                features_url: self.0.config.features_url.clone(),
-                sends_context: self.0.config.sends_context,
-            };
-            for store in stores {
-                match timeout_at(deadline, store.attach(target.clone())).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => log::error!("could not attach a feature store: {error}"),
-                    Err(_) => log::error!("a feature store did not attach in time"),
+            if let Err(error) = self.start(deadline).await {
+                if error.is_panic() {
+                    std::panic::resume_unwind(error.into_panic()); // a store's own, which the application is to see
                 }
-            }
-            if let (Some(transport), false) = (transport, self.is_closed()) {
-                let transport = transport.clone();
-                tokio::spawn(async move { transport.start().await }); // it may wait for the first features
             }
         }
 
@@ -386,27 +426,71 @@ impl FeatureHubProvider {
             matches!(status.readiness, Readiness::Ready | Readiness::Failed)
                 || (status.has_features && status.stopped())
         };
-        let in_time = timeout_at(deadline, status.wait_for(settled)).await.is_ok();
-        let mut emitted = self.0.events.emitted();
-        if emitted.closed {
-            return;
-        }
-        emitted.initialised = true;
-        if !in_time {
-            let message =
-                format!("FeatureHub did not become ready within {:?}", self.0.config.wait_for_ready);
+        let polling = polling.as_deref();
+        let late = tokio::select! {
+            biased;
+            in_time = timeout_at(deadline, status.wait_for(settled)) => match in_time {
+                Ok(_) => None,
+                Err(_) => {
+                    Some(format!("FeatureHub did not become ready within {:?}", self.0.config.wait_for_ready))
+                }
+            },
+            () = give_up(polling) => {
+                Some("the request for features failed, and with a poll interval of 0 there is no other".into())
+            }
+            () = keep_asking(polling) => None, // it never ends
+        };
+        if let Some(message) = late {
+            let mut emitted = self.0.events.emitted();
+            if emitted.closed {
+                return;
+            }
+            emitted.initialised = true;
             log::error!("{message}");
             self.0.events.send(ProviderEvent::Error { fatal: false, message });
         }
-        let status = repository.status();
-        self.0.events.follow(&mut emitted, status);
-        drop(emitted);
         // one that was only not ready in time can still become ready
-        if status.readiness == Readiness::Failed {
-            for store in stores {
-                store.close();
-            }
+        if repository.status().readiness == Readiness::Failed {
+            Attached::close(&self.0.attached);
         }
+    }
+
+    /// Attaches the stores, then starts the connection: on a task of its own, so that it carries on if the application
+    /// stops waiting for it. It ends if the provider is closed, and does not keep it from being dropped.
+    fn start(&self, deadline: Instant) -> tokio::task::JoinHandle<()> {
+        let config = &self.0.config;
+        let (stores, transport) = (config.stores.clone(), config.transport.clone());
+        let polling = config.polling.clone();
+        let attached = self.0.attached.clone();
+        let mut closed = self.0.closed.subscribe();
+        let target = StoreTarget {
+            repository: config.repository.clone(),
+            host: config.host.clone(),
+            api_key: config.api_key.clone(),
+            features_url: config.features_url.clone(),
+            sends_context: config.sends_context,
+        };
+        let starting = async move {
+            for store in &stores {
+                match timeout_at(deadline, store.attach(target.clone())).await {
+                    Ok(Ok(())) => Attached::add(&attached, store),
+                    Ok(Err(error)) => log::error!("could not attach a feature store: {error}"),
+                    Err(_) => log::error!("a feature store did not attach in time"),
+                }
+            }
+            if let Some(polling) = polling {
+                polling.start().await; // before anything looks at whether its request failed
+            } else if let Some(transport) = transport {
+                tokio::spawn(async move { transport.start().await }); // it may wait for the first features
+            }
+        };
+        tokio::spawn(async move {
+            tokio::select! {
+                biased; // one that was already closed starts nothing
+                _ = closed.wait_for(|closed| *closed) => {}
+                () = starting => {}
+            }
+        })
     }
 
     /// Makes sure the features held are the context's, for a source that evaluates them for one context at a time
@@ -430,11 +514,12 @@ impl FeatureHubProvider {
                 return; // while this waited for its turn
             }
             if let (Some(transport), false) = (&self.0.config.transport, repository.status().stopped()) {
+                self.0.asked.fetch_add(1, Ordering::SeqCst);
                 let (transport, answered) = (transport.clone(), self.0.answered.clone());
                 // it carries on if this resolution stops waiting
                 tokio::spawn(async move {
                     transport.context_changed().await;
-                    answered.fetch_add(1, Ordering::SeqCst);
+                    answered.send_modify(|answered| *answered += 1);
                 });
             }
         };
@@ -447,28 +532,42 @@ impl FeatureHubProvider {
 
         let not_ready = |message: &str| failure(EvaluationErrorCode::ProviderNotReady, message);
         let late = || not_ready("the features for this evaluation context have not arrived");
-        let answered = self.0.answered.load(Ordering::SeqCst);
+        let mut answers = self.0.answered.subscribe();
+        let answered = *answers.borrow();
         let _turn = timeout_at(deadline, self.0.turn.lock()).await.map_err(|_| late())?;
         let changed = repository.change_context(&header, wire);
-        if changed || (ask_again && self.0.answered.load(Ordering::SeqCst) == answered) {
+        if changed || (ask_again && *answers.borrow() == answered) {
             ask_source();
         }
 
+        let polling = self.0.config.polling.as_deref();
         let mut status = repository.watch();
-        loop {
-            // before looking, so that a change after it is seen
-            let stopped = status.borrow_and_update().stopped();
-            if let Some(features) = repository.view_for(&header) {
-                return Ok(features);
+        let arrive = async {
+            loop {
+                // before looking for the features, so that a change after it is seen
+                let stopped = status.borrow_and_update().stopped();
+                let all_answered = *answers.borrow_and_update() == self.0.asked.load(Ordering::SeqCst);
+                if let Some(features) = repository.view_for(&header) {
+                    return Ok(features);
+                }
+                if stopped {
+                    return Err(not_ready(
+                        "FeatureHub has stopped sending features, so this context's cannot be fetched",
+                    ));
+                }
+                if all_answered && polling.is_some_and(PollingTransport::asks_once) {
+                    return Err(not_ready("the request for this evaluation context's features failed"));
+                }
+                tokio::select! {
+                    _ = status.changed() => {}
+                    _ = answers.changed() => {}
+                }
             }
-            if stopped {
-                return Err(not_ready(
-                    "FeatureHub has stopped sending features, so this context's cannot be fetched",
-                ));
-            }
-            if !matches!(timeout_at(deadline, status.changed()).await, Ok(Ok(()))) {
-                return Err(late());
-            }
+        };
+        tokio::select! {
+            biased;
+            features = timeout_at(deadline, arrive) => features.unwrap_or_else(|_| Err(late())),
+            () = keep_asking(polling) => Err(late()),
         }
     }
 
@@ -519,18 +618,50 @@ impl FeatureHubProvider {
     }
 }
 
+const SHUT_DOWN: &str = "the FeatureHub provider has been closed: create a new one";
+
 fn shut_down() -> EvaluationError {
-    failure(EvaluationErrorCode::ProviderNotReady, "the FeatureHub provider has been closed")
+    failure(EvaluationErrorCode::ProviderNotReady, SHUT_DOWN)
+}
+
+/// Waits until polling has failed and nothing asks again, if that can be.
+async fn give_up(polling: Option<&PollingTransport>) {
+    match polling {
+        Some(polling) => polling.gives_up().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// While something waits for features, has passive polling ask again for them. It never ends.
+async fn keep_asking(polling: Option<&PollingTransport>) {
+    match polling {
+        Some(polling) => polling.keep_asking().await,
+        None => std::future::pending().await,
+    }
 }
 
 #[async_trait]
 impl FeatureProvider for FeatureHubProvider {
     async fn initialize(&mut self, context: &EvaluationContext) {
-        let _ = self.unless_closed(self.connect(context)).await; // closing it is no failure
+        if self.is_closed() {
+            // OpenFeature's initialisation has no result to give the error in
+            log::error!("{SHUT_DOWN}");
+            self.0.events.emitted().refused = true;
+            self.0.events.send(ProviderEvent::Error { fatal: true, message: SHUT_DOWN.into() });
+            return;
+        }
+        let _ = self.unless_closed(self.connect(context)).await; // closing it meanwhile is no failure
     }
 
     fn status(&self) -> ProviderStatus {
-        if self.is_closed() || !self.0.events.emitted().initialised {
+        let (initialised, refused) = {
+            let emitted = self.0.events.emitted();
+            (emitted.initialised, emitted.refused)
+        };
+        if refused {
+            return ProviderStatus::Error;
+        }
+        if self.is_closed() || !initialised {
             return ProviderStatus::NotReady;
         }
         let status = self.repository().status();

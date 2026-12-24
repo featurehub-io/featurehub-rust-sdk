@@ -1,0 +1,162 @@
+//! Nothing logged, at any level, and no error or event has a URL's query, user and password, or an API key, nor the
+//! user's context (featurehub-protocol.yaml `featurehub_edge.request_url.in_logs`). In a program of its own, as there is
+//! one logger for each.
+
+use std::sync::Mutex;
+use std::time::Duration;
+
+use axum::http::{header, StatusCode};
+use axum::response::IntoResponse;
+use featurehub_openfeature::*;
+use open_feature::provider::FeatureProvider;
+use open_feature::EvaluationContext;
+
+static HEARD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+struct Recorder;
+
+impl log::Log for Recorder {
+    fn enabled(&self, _: &log::Metadata) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record) {
+        hear(format!("{} {}: {}", record.level(), record.target(), record.args()));
+    }
+
+    fn flush(&self) {}
+}
+
+fn hear(text: String) {
+    HEARD.lock().unwrap().push(text);
+}
+
+const USER: &str = "lingling";
+const PASSWORD: &str = "always-wonder";
+const QUERY: &str = "keep-silent";
+const KEY: &str = "sirilak";
+const CONTEXT: &str = "khon-kaen";
+
+const FEATURE: &str = r#"{"id":"1","key":"dish","version":1,"type":"STRING","value":"tofu"}"#;
+
+/// Answers with a status, and this in place of a feature. `URL` is the request's own, as an error page can have.
+async fn serve(status: u16, feature: &'static str) -> String {
+    let answer = move |request: axum::extract::Request| async move {
+        let feature = feature.replace(
+            "URL",
+            &format!("{} {:?}", request.uri(), request.headers().get("x-featurehub")).replace('"', ""),
+        );
+        let status = StatusCode::from_u16(status).unwrap();
+        if feature.starts_with("GET") {
+            return (
+                status,
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                format!("event: features\ndata: {feature}\n\n{feature}"),
+            )
+                .into_response();
+        }
+        if request.uri().path().contains("/features/") {
+            let events = format!("event: features\ndata: [{feature}]\n\nevent: bye\ndata: {{}}\n\n");
+            (status, [(header::CONTENT_TYPE, "text/event-stream")], events).into_response()
+        } else if request.uri().path().starts_with("/own") {
+            (status, format!("[{feature}]")).into_response()
+        } else {
+            (status, format!(r#"[{{"id":"kwong","features":[{feature}]}}]"#)).into_response()
+        }
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move { axum::serve(listener, axum::Router::new().fallback(answer)).await });
+    address
+}
+
+async fn use_provider(builder: FeatureHubProviderBuilder) {
+    let policy = ReconnectPolicy { max_attempts: Some(2), max_delay: Duration::ZERO, ..Default::default() };
+    let builder = builder.reconnect_policy(policy).wait_for_ready(Duration::from_millis(600));
+    let mut provider = match builder.build() {
+        Ok(provider) => provider,
+        Err(error) => return hear(format!("{error} {error:?}")),
+    };
+    let mut events = provider.events();
+    let context = EvaluationContext::default().with_targeting_key(CONTEXT);
+    provider.initialize(&context).await;
+    if let Err(error) = provider.resolve_string_value("dish", &context).await {
+        hear(format!("{error:?}"));
+    }
+    let moved = context.with_custom_field("city", CONTEXT);
+    if let Err(error) = provider.set_context(&moved).await {
+        hear(format!("{error:?}"));
+    }
+    while let Ok(event) = events.try_recv() {
+        hear(format!("{event:?}"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_logged_or_reported_has_a_secret() {
+    log::set_logger(&Recorder).unwrap();
+    log::set_max_level(log::LevelFilter::Trace);
+
+    let mut hosts = Vec::new();
+    for status in [200, 403, 503] {
+        hosts.push(serve(status, FEATURE).await);
+    }
+    for page in [
+        "GET URL",
+        r#""URL""#,
+        r#"{"id":"1","key":"dish","version":"URL","type":"STRING"}"#,
+        r#"{"id":"1","key":"dish","version":1,"type":"URL"}"#,
+        r#"{"id":"1","key":"dish","version":1,"type":"STRING","strategies":"URL"}"#,
+    ] {
+        hosts.push(serve(200, page).await);
+    }
+    hosts.push("127.0.0.1:1".to_owned()); // nothing listens there
+    hosts.push("[orm".to_owned()); // not a URL
+    let api_key = format!("default/isaan/{KEY}");
+    let api_key = api_key.as_str();
+    let uses = hosts.iter().map(|host| async move {
+        let url = |path: &str| format!("http://{USER}:{PASSWORD}@{host}{path}?token={QUERY}");
+        let edge = |mode| {
+            let builder = FeatureHubProvider::builder().host(url("")).api_key(api_key).mode(mode);
+            if mode == ConnectMode::Streaming {
+                builder
+            } else {
+                builder.poll_interval(Duration::ZERO)
+            }
+        };
+        let own = FeatureHubProvider::builder().features_url(url("/own")).send_context(true);
+        let update = async {
+            match FeatureUpdater::new(&url(""), api_key) {
+                Ok(updater) => {
+                    hear(format!("{:?}", updater.update("dish", &FeatureUpdate::value("tofu")).await))
+                }
+                Err(error) => hear(format!("{error} {error:?}")),
+            }
+        };
+        tokio::join!(
+            use_provider(edge(ConnectMode::Streaming)),
+            use_provider(edge(ConnectMode::ActivePolling)),
+            use_provider(edge(ConnectMode::PassivePolling)),
+            use_provider(own.poll_interval(Duration::ZERO)),
+            update
+        );
+    });
+    futures_util::future::join_all(uses).await;
+
+    let heard = HEARD.lock().unwrap().clone();
+    for expected in [
+        "could not fetch",
+        "the stream failed",
+        "Failed(",
+        "invalid JSON",
+        "invalid feature",
+        "not an http or https URL",
+    ] {
+        assert!(heard.iter().any(|line| line.contains(expected)), "nothing said {expected:?}");
+    }
+    let leaks: Vec<_> = heard
+        .iter()
+        .filter(|line| [USER, PASSWORD, QUERY, KEY, CONTEXT].iter().any(|secret| line.contains(secret)))
+        .collect();
+    assert!(leaks.is_empty(), "{} of {}: {leaks:#?}", leaks.len(), heard.len());
+}

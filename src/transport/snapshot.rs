@@ -8,7 +8,7 @@ use super::edge::split_url;
 use super::polling::{describe, etag_for, store_etag, Fetch, Fetched, StoredEtag};
 use super::TransportTarget;
 use crate::js::{encode_query, sendable_query};
-use crate::model::FeatureState;
+use crate::model::{why_invalid, FeatureState};
 use crate::repository::{FeatureRepository, Source, SourceContext};
 
 pub(crate) struct SnapshotFetch {
@@ -64,7 +64,7 @@ fn decode(body: &[u8]) -> Result<(Vec<FeatureState>, Option<String>), String> {
         return Err("the snapshot's features are not a list".into());
     }
     let features = serde_json::from_value(features)
-        .map_err(|error| format!("the snapshot has an invalid feature: {error}"))?;
+        .map_err(|error| format!("the snapshot has an invalid feature: {}", why_invalid(&error)))?;
     Ok((features, sha))
 }
 
@@ -85,7 +85,7 @@ impl Fetch for SnapshotFetch {
         if let Some(etag) = etag {
             request = request.header(IF_NONE_MATCH, etag);
         }
-        let response = request.send().await.map_err(|error| describe(&error))?;
+        let response = request.send().await.map_err(describe)?;
 
         let status = response.status();
         match status.as_u16() {
@@ -103,7 +103,7 @@ impl Fetch for SnapshotFetch {
         }
 
         let etag = response.headers().get(ETAG).and_then(|etag| etag.to_str().ok()).map(String::from);
-        let body = response.bytes().await.map_err(|error| describe(&error))?;
+        let body = response.bytes().await.map_err(describe)?;
         let (features, sha) = decode(&body)?;
         if !repository.set_features_at(Some(context.epoch), features, Source::FeatureHub) {
             return Ok(Fetched::Superseded);

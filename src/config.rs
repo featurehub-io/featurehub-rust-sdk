@@ -74,6 +74,8 @@ pub struct FeatureHubProviderBuilder {
 pub(crate) struct Config {
     pub(crate) repository: Arc<FeatureRepository>,
     pub(crate) transport: Option<Arc<dyn Transport>>,
+    /// The same transport, if it is the SDK's own polling.
+    pub(crate) polling: Option<Arc<PollingTransport>>,
     pub(crate) host: Option<String>,
     pub(crate) api_key: Option<String>,
     pub(crate) features_url: Option<String>,
@@ -451,13 +453,14 @@ impl FeatureHubProviderBuilder {
             sends_context,
             limits: self.limits,
         };
-        let transport = match self.transport.take() {
-            Some(factory) => Some(factory(target.clone())),
+        let (transport, polling) = match self.transport.take() {
+            Some(factory) => (Some(factory(target.clone())), None),
             None => built_in_transport(&target),
         };
         Ok(Config {
             repository: target.repository.clone(),
             transport,
+            polling,
             host: target.host.clone(),
             api_key: target.api_key.clone(),
             features_url: target.features_url.clone(),
@@ -472,15 +475,22 @@ impl FeatureHubProviderBuilder {
     }
 }
 
-fn built_in_transport(target: &TransportTarget) -> Option<Arc<dyn Transport>> {
-    if let Some(url) = &target.features_url {
-        return Some(Arc::new(PollingTransport::new(target, SnapshotFetch::new(target, url))));
-    }
-    let (host, api_key) = (target.host.as_ref()?, target.api_key.as_ref()?);
-    Some(match target.mode {
-        ConnectMode::Streaming => Arc::new(StreamingTransport::new(target, host, api_key)),
-        _ => Arc::new(PollingTransport::new(target, EdgeFetch::new(target, host, api_key))),
-    })
+/// The SDK's own transport, and the same one again if it polls.
+fn built_in_transport(
+    target: &TransportTarget,
+) -> (Option<Arc<dyn Transport>>, Option<Arc<PollingTransport>>) {
+    let polling = match (&target.features_url, &target.host, &target.api_key) {
+        (Some(url), ..) => PollingTransport::new(target, SnapshotFetch::new(target, url)),
+        (None, Some(host), Some(api_key)) if target.mode == ConnectMode::Streaming => {
+            return (Some(Arc::new(StreamingTransport::new(target, host, api_key))), None);
+        }
+        (None, Some(host), Some(api_key)) => {
+            PollingTransport::new(target, EdgeFetch::new(target, host, api_key))
+        }
+        _ => return (None, None),
+    };
+    let polling = Arc::new(polling);
+    (Some(polling.clone()), Some(polling))
 }
 
 /// Redirects are not followed: they are not a valid answer from Edge, and would take the headers elsewhere.
@@ -489,13 +499,13 @@ pub(crate) fn new_http_client() -> Result<reqwest::Client, ConfigError> {
     client.map_err(|cause| ConfigError(format!("could not make an HTTP client: {cause}")))
 }
 
-/// Checks that a setting is a URL that can be requested.
+/// Checks that a setting is a URL that can be requested. The error does not have it, as it can hold a password or token.
 pub(crate) fn check_url(setting: &str, url: &str) -> Result<(), ConfigError> {
     let parsed = reqwest::Url::parse(url);
     if parsed.is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host()) {
         Ok(())
     } else {
-        error(format!("the {setting} is \"{url}\", which is not an http or https URL"))
+        error(format!("the {setting} is not an http or https URL"))
     }
 }
 

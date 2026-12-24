@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use serde_json::Value;
 use tokio::sync::watch;
 
-use crate::model::FeatureState;
+use crate::model::{why_invalid, FeatureState};
 
 /// Whether the features held can be used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,6 +111,8 @@ struct State {
     held_for: String,
     /// The application has asked for a context's features.
     context_chosen: bool,
+    /// The source has sent a full set, for whatever context.
+    source_answered: bool,
     listeners: Vec<(u64, Listener)>,
     next_listener: u64,
     /// Events not delivered yet, each with the listeners there were when it happened.
@@ -157,6 +159,7 @@ impl FeatureRepository {
                 context: Arc::default(),
                 held_for: String::new(),
                 context_chosen: false,
+                source_answered: false,
                 listeners: Vec::new(),
                 next_listener: 0,
                 queue: VecDeque::new(),
@@ -325,7 +328,7 @@ impl FeatureRepository {
                     Ok(feature) => {
                         self.set_feature_at(epoch, feature, Source::FeatureHub);
                     }
-                    Err(error) => log::warn!("skipped an invalid feature: {error}"),
+                    Err(error) => log::warn!("skipped an invalid feature: {}", why_invalid(&error)),
                 },
                 None => return unreadable(name),
             },
@@ -365,7 +368,22 @@ impl FeatureRepository {
         features: Vec<FeatureState>,
         source: Source,
     ) -> bool {
-        let mut state = self.lock();
+        self.apply_set(self.lock(), epoch, features, source)
+    }
+
+    /// A full set that only does until the source has sent one of its own: ignored, and `false`, if it has.
+    pub(crate) fn set_features_before_the_source(&self, features: Vec<FeatureState>, source: Source) -> bool {
+        let state = self.lock();
+        !state.source_answered && self.apply_set(state, None, features, source)
+    }
+
+    fn apply_set<'a>(
+        &'a self,
+        mut state: MutexGuard<'a, State>,
+        epoch: Option<u64>,
+        features: Vec<FeatureState>,
+        source: Source,
+    ) -> bool {
         if epoch.is_some_and(|epoch| epoch != state.context.epoch) {
             return false;
         }
@@ -383,6 +401,7 @@ impl FeatureRepository {
         state.features = Arc::new(set);
         state.status.has_features = true;
         state.status.fetched |= from_source;
+        state.source_answered |= from_source;
         // a store's features are the current context's too, so they end a change of context as the source's do
         state.held_for = state.context.header.clone();
         state.status.awaiting_context = false;
@@ -787,7 +806,7 @@ pub(crate) fn decode_features(features: &Value) -> Option<Vec<FeatureState>> {
     let decode = |feature: &Value| match serde_json::from_value(feature.clone()) {
         Ok(feature) => Some(feature),
         Err(error) => {
-            log::warn!("skipped an invalid feature: {error}");
+            log::warn!("skipped an invalid feature: {}", why_invalid(&error));
             None
         }
     };

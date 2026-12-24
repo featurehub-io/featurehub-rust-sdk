@@ -58,7 +58,8 @@ pub trait FeatureStore: Send + Sync + 'static {
     /// If it fails, that is logged and the provider carries on without the store.
     async fn attach(&self, target: StoreTarget) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
-    /// Stops following updates, and releases what the store holds.
+    /// Stops following updates, and releases what the store holds. Only called if the store attached: one that refused may
+    /// be another provider's.
     fn close(&self) {}
 }
 

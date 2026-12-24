@@ -77,7 +77,7 @@ fn to_json(value: &serde_yaml_ng::Value) -> Value {
 ///   checkout-config: {currency: NZD}
 /// ```
 ///
-/// When FeatureHub's features arrive, they replace the file's.
+/// When FeatureHub's features arrive, they replace the file's. If they have already, the file's are not used.
 #[derive(Clone, Debug)]
 pub struct LocalYamlStore {
     path: PathBuf,
@@ -124,7 +124,10 @@ impl FeatureStore for LocalYamlStore {
         let environment_id = target.environment_id();
         let features =
             read(&self.path).iter().map(|(key, value)| feature_of(key, value, environment_id)).collect();
-        target.repository.set_features(features, SOURCE);
+        // as a full set, it would remove every feature that is not in the file
+        if !target.repository.set_features_before_the_source(features, SOURCE) {
+            log::warn!("the flags in {} are not used: FeatureHub has sent its features", self.path.display());
+        }
         Ok(())
     }
 }
