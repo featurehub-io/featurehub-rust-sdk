@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::FutureExt;
 use open_feature::provider::FeatureProvider;
 use open_feature::EvaluationContext;
 use reqwest::header::{HeaderMap, HeaderValue};
@@ -223,6 +224,46 @@ async fn a_stale_environment_is_of_the_context_it_was_for() {
         let found = provider.resolve_string_value("dish", &in_city("isaan")).await.unwrap().value;
         assert_eq!(found, "for city=isaan", "{mode:?}");
         assert!(!provider.repository().is_environment_stale(), "{mode:?}");
+    }
+}
+
+/// The application changes the context from a listener, while a full set is being applied: that set is the last
+/// context's, and must not be taken for the new one's.
+#[tokio::test]
+async fn a_full_set_is_of_the_context_it_was_for_when_a_listener_changes_it() {
+    for mode in MODES {
+        for on_readiness in [true, false] {
+            let server = Server::start(|asked| match header_of(asked) {
+                "city=isaan" => served(asked, None, 200).after(millis(300)),
+                _ => served(asked, None, 200),
+            })
+            .await;
+            let provider = fetching(&server, mode);
+            let seen: Arc<std::sync::Mutex<Option<Status>>> = Arc::default();
+            let (changing, first) = (provider.clone(), seen.clone());
+            let subscription = provider.repository().subscribe(move |event| {
+                let wanted = match event {
+                    RepositoryEvent::Readiness(readiness) => on_readiness && *readiness == Readiness::Ready,
+                    RepositoryEvent::FeaturesReceived(..) => !on_readiness,
+                    _ => false,
+                };
+                let mut first = first.lock().unwrap();
+                if wanted && first.is_none() {
+                    // it asks, and nothing here can wait for the answer
+                    let _ = changing.set_context(&in_city("isaan")).now_or_never();
+                    *first = Some(changing.repository().status());
+                }
+            });
+            let what = format!("{mode:?} {on_readiness}");
+            provider.clone().initialize(&in_city("bangkok")).await;
+            let status = seen.lock().unwrap().expect("the listener was told");
+            assert!(status.awaiting_context && !status.fetched, "{what}");
+            assert_eq!(status.readiness, Readiness::Stale, "{what}");
+            let found = provider.resolve_string_value("dish", &in_city("isaan")).await.unwrap().value;
+            assert_eq!(found, "for city=isaan", "{what}");
+            assert_eq!(server.count(), 2, "{what}");
+            drop(subscription); // it holds the provider
+        }
     }
 }
 

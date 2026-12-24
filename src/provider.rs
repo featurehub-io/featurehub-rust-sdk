@@ -1,5 +1,6 @@
 //! The OpenFeature provider.
 
+use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -7,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use async_trait::async_trait;
 use open_feature::provider::{FeatureProvider, ProviderMetadata, ProviderStatus, ResolutionDetails};
 use open_feature::{EvaluationContext, EvaluationError, EvaluationErrorCode, EvaluationResult, StructValue};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tokio::time::{timeout_at, Instant};
 
 use crate::config::{Config, FeatureHubProviderBuilder};
@@ -59,6 +60,8 @@ struct Emitted {
     ready: bool,
     stale: bool,
     fatal: bool,
+    /// The provider is closed: nothing is emitted after.
+    closed: bool,
 }
 
 impl Events {
@@ -92,6 +95,9 @@ impl Events {
 
     fn on_repository_event(&self, event: &RepositoryEvent, status: Status) {
         let mut emitted = self.emitted();
+        if emitted.closed {
+            return;
+        }
         match event {
             RepositoryEvent::FeaturesChanged { updated, .. } if emitted.ready && !updated.is_empty() => {
                 self.send(ProviderEvent::ConfigurationChanged { flags_changed: updated.clone() });
@@ -107,7 +113,8 @@ struct Inner {
     events: Arc<Events>,
     _subscription: RepositorySubscription,
     started: AtomicBool,
-    closed: AtomicBool,
+    /// Whether the provider is closed, which ends what is waiting.
+    closed: watch::Sender<bool>,
     /// The one user of a source that is sent the context, once it is known: their key, or none if they have none.
     user: Mutex<Option<Option<String>>>,
     /// Held by the resolution that is changing the context, or waiting for its features.
@@ -118,9 +125,10 @@ struct Inner {
 
 impl Inner {
     fn close(&self) {
-        if self.closed.swap(true, Ordering::SeqCst) {
+        if self.closed.send_replace(true) {
             return;
         }
+        self.events.emitted().closed = true;
         if let Some(transport) = &self.config.transport {
             transport.close();
         }
@@ -185,7 +193,7 @@ impl FeatureHubProvider {
             events,
             _subscription: subscription,
             started: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
+            closed: watch::Sender::new(false),
             user: Mutex::default(),
             turn: tokio::sync::Mutex::default(),
             answered: Arc::default(),
@@ -238,7 +246,7 @@ impl FeatureHubProvider {
         }
         if self.0.config.sends_context {
             self.check_user(&context)?;
-            self.await_context(&context, self.deadline(), true).await?;
+            self.unless_closed(self.await_context(&context, self.deadline(), true)).await??;
         }
         Ok(())
     }
@@ -304,7 +312,17 @@ impl FeatureHubProvider {
     }
 
     fn is_closed(&self) -> bool {
-        self.0.closed.load(Ordering::SeqCst)
+        *self.0.closed.borrow()
+    }
+
+    /// What `waiting` comes to, or an error as soon as the provider is closed.
+    async fn unless_closed<T>(&self, waiting: impl Future<Output = T> + Send) -> EvaluationResult<T> {
+        let mut closed = self.0.closed.subscribe();
+        tokio::select! {
+            biased; // one that was already closed waits for nothing
+            _ = closed.wait_for(|closed| *closed) => Err(shut_down()),
+            result = waiting => Ok(result),
+        }
     }
 
     fn deadline(&self) -> Instant {
@@ -370,6 +388,9 @@ impl FeatureHubProvider {
         };
         let in_time = timeout_at(deadline, status.wait_for(settled)).await.is_ok();
         let mut emitted = self.0.events.emitted();
+        if emitted.closed {
+            return;
+        }
         emitted.initialised = true;
         if !in_time {
             let message =
@@ -467,7 +488,7 @@ impl FeatureHubProvider {
             self.check_user(context)?; // before anything is asked for
         }
         if let Some(transport) = transport {
-            let _ = timeout_at(deadline, transport.refresh_if_stale()).await;
+            let _ = self.unless_closed(timeout_at(deadline, transport.refresh_if_stale())).await?;
         }
 
         let status = repository.status();
@@ -481,7 +502,7 @@ impl FeatureHubProvider {
         }
         let context = context?;
         let features = if *sends_context {
-            self.await_context(&context, deadline, false).await?
+            self.unless_closed(self.await_context(&context, deadline, false)).await??
         } else {
             repository.view()
         };
@@ -505,7 +526,7 @@ fn shut_down() -> EvaluationError {
 #[async_trait]
 impl FeatureProvider for FeatureHubProvider {
     async fn initialize(&mut self, context: &EvaluationContext) {
-        self.connect(context).await;
+        let _ = self.unless_closed(self.connect(context)).await; // closing it is no failure
     }
 
     fn status(&self) -> ProviderStatus {
