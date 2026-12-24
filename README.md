@@ -98,6 +98,7 @@ OpenFeature's Rust SDK returns errors, and you give your default with `unwrap_or
 | `TypeMismatch`              | The feature has another type, or its value cannot be converted              |
 | `ParseError`                | A JSON feature's value is not valid JSON                                    |
 | `InvalidContext`            | The context holds something other than strings, numbers, booleans, dates or lists of them |
+| `InvalidContext`            | With a server-evaluated key, the context is another user's: that user needs a new provider |
 | `ProviderNotReady`          | No features have arrived (for this context), or the provider is closed      |
 | `General("DISABLED")`       | The feature exists, but **has no value set** (`featurehub_openfeature::DISABLED`) |
 | `General("PROVIDER_FATAL")` | FeatureHub rejected the connection (`featurehub_openfeature::PROVIDER_FATAL`) |
@@ -319,7 +320,8 @@ Extending it
 * `transport` replaces how features are fetched: implement `Transport` and fill the `FeatureRepository` it is given. If
   your source is sent the evaluation context, take a `receiver()` from the repository for each request, and fill it
   through that: it ignores features that arrive after the context has changed.
-* `store` adds a `FeatureStore`, which supplies features from elsewhere and can keep a copy of those that arrive.
+* `store` adds a `FeatureStore`, which supplies features from elsewhere and can keep a copy of those that arrive. If it
+  keeps each context's features apart, load them through a `receiver()` too, `with_source` naming your store.
 
 What it does not do
 -------------------

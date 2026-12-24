@@ -295,7 +295,7 @@ impl FeatureRepository {
     /// request or connection, taken before it is made. It has the context to send, and ignores what arrives for it once
     /// the context has changed.
     pub fn receiver(self: &Arc<Self>) -> ContextReceiver {
-        ContextReceiver { repository: self.clone(), context: self.context() }
+        ContextReceiver { repository: self.clone(), context: self.context(), source: Source::FeatureHub }
     }
 
     /// A full set of features, which replaces those held.
@@ -559,9 +559,18 @@ impl FeatureRepository {
 pub struct ContextReceiver {
     repository: Arc<FeatureRepository>,
     context: Arc<SourceContext>,
+    source: Source,
 }
 
 impl ContextReceiver {
+    /// Says where the features come from, for a [`FeatureStore`](crate::FeatureStore) that keeps each context's apart:
+    /// it is [`Source::FeatureHub`] otherwise, as for a transport.
+    #[must_use]
+    pub fn with_source(mut self, source: Source) -> Self {
+        self.source = source;
+        self
+    }
+
     /// The attributes to send, each a list of strings. Empty if strategies are evaluated here instead.
     pub fn context_attributes(&self) -> &BTreeMap<String, Vec<String>> {
         &self.context.attributes
@@ -579,17 +588,17 @@ impl ContextReceiver {
 
     /// A full set of features, which replaces those held.
     pub fn set_features(&self, features: Vec<FeatureState>) -> bool {
-        self.repository.set_features_at(Some(self.context.epoch), features, Source::FeatureHub)
+        self.repository.set_features_at(Some(self.context.epoch), features, self.source.clone())
     }
 
     /// One feature, added or updated.
     pub fn set_feature(&self, feature: FeatureState) -> bool {
-        self.repository.set_feature_at(Some(self.context.epoch), feature, Source::FeatureHub)
+        self.repository.set_feature_at(Some(self.context.epoch), feature, self.source.clone())
     }
 
     /// Removes a feature, by its id, its key, or both.
     pub fn delete_feature(&self, id: Option<&str>, key: Option<&str>) -> bool {
-        self.repository.delete_feature_at(Some(self.context.epoch), id, key, Source::FeatureHub)
+        self.repository.delete_feature_at(Some(self.context.epoch), id, key, self.source.clone())
     }
 
     /// Applies an event of FeatureHub's own stream with its data, as [`FeatureRepository::apply_event`] does. `false`
