@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use super::server::*;
 use crate::context::context_sha;
 use crate::repository::Status;
+use crate::store::{FeatureStore, StoreTarget};
 use crate::transport::{Transport, TransportTarget};
 use crate::*;
 
@@ -504,6 +505,111 @@ fn a_single_update_for_a_new_context_is_not_the_last_ones() {
     repository.set_feature(feature("1", "dish", "for isaan"), Source::FeatureHub);
     assert_eq!(repository.feature("dish").unwrap().value, "for isaan");
     assert!(repository.view_for("city=isaan").is_none());
+}
+
+/// Each kind of listener changes the user's plan while the last plan's full set is being applied (conformance
+/// `context-changed-by-a-listener`).
+#[test]
+fn a_listeners_change_of_context_waits_for_its_own_full_set() {
+    let feature = |key: &str, version, value: &str| {
+        FeatureState::new(format!("id-{key}"), key, version, FeatureType::String).with_value(value)
+    };
+    for told_of in ["readiness", "new features", "a change"] {
+        let repository = Arc::new(FeatureRepository::new());
+        repository.change_context("plan=trial", Default::default());
+        if told_of == "a change" {
+            // the first full set is not one
+            repository.set_features(vec![feature("dish", 5, "trial")], Source::FeatureHub);
+        }
+        repository.change_context("plan=free", Default::default());
+        let changing = Arc::downgrade(&repository);
+        let _subscription = repository.subscribe(move |event| {
+            let told = match event {
+                RepositoryEvent::Readiness(Readiness::Ready) => told_of == "readiness",
+                RepositoryEvent::FeaturesReceived(..) => told_of == "new features",
+                RepositoryEvent::FeaturesChanged { .. } => told_of == "a change",
+                _ => false,
+            };
+            if told {
+                changing.upgrade().unwrap().change_context("plan=paid", Default::default());
+            }
+        });
+        let free = vec![feature("dish", 5, "free"), feature("drink", 5, "free")];
+        assert!(repository.receiver().set_features(free));
+
+        let is_waiting = || {
+            let status = repository.status();
+            assert_eq!(repository.context_header().as_deref(), Some("plan=paid"), "{told_of}");
+            assert!(status.awaiting_context && !status.fetched, "{told_of}");
+            assert_eq!(status.readiness, Readiness::Stale, "{told_of}");
+            assert!(repository.view_for("plan=paid").is_none(), "{told_of}");
+        };
+        is_waiting();
+        let paid = repository.receiver();
+        assert!(paid.set_feature(feature("dish", 6, "single")));
+        is_waiting();
+        assert_eq!(repository.feature("dish").unwrap().value, "free", "{told_of}");
+
+        assert!(paid.set_features(vec![feature("dish", 1, "paid")]));
+        assert_eq!(repository.readiness(), Readiness::Ready, "{told_of}");
+        let held = repository.view_for("plan=paid").unwrap();
+        assert_eq!((held.len(), &held["dish"].value), (1, &json!("paid")), "{told_of}");
+    }
+}
+
+/// An application's own store, which keeps each context's features apart and takes a while to read them.
+struct SlowShelf;
+
+#[async_trait]
+impl FeatureStore for SlowShelf {
+    async fn attach(&self, target: StoreTarget) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let receiver = target.repository.receiver().with_source(Source::Store("slow-shelf"));
+        let value = format!("stored for {}", receiver.context_header().unwrap_or_default());
+        tokio::time::sleep(millis(200)).await;
+        receiver.set_features(vec![
+            FeatureState::new("id-dish", "dish", 9, FeatureType::String).with_value(value)
+        ]);
+        Ok(())
+    }
+}
+
+/// What a store loads is of the context it was loaded for (feature-store.yaml
+/// `local_storage_store.context_changed_while_attaching`).
+#[tokio::test]
+async fn a_stores_features_are_not_a_context_that_changed_while_it_was_attaching() {
+    let plan = |plan: &str| {
+        EvaluationContext::default().with_targeting_key("lingling").with_custom_field("plan", plan)
+    };
+    for mode in MODES {
+        for changes in [false, true] {
+            let server = Server::start(|asked| served(asked, None, 200).after(millis(1200))).await;
+            let policy = ReconnectPolicy { max_attempts: Some(1), ..Default::default() };
+            let builder = edge(&server, SERVER_KEY).mode(mode).reconnect_policy(policy).store(SlowShelf);
+            let builder = builder.poll_interval(Duration::ZERO).wait_for_ready(millis(600));
+            let provider = builder.build().unwrap();
+            let mut starting = provider.clone();
+            let (free, paid) = (plan("free"), plan("paid"));
+            let change = async {
+                tokio::time::sleep(millis(50)).await;
+                if changes {
+                    assert!(provider.set_context(&paid).await.is_err(), "{mode:?}: nothing has answered");
+                }
+            };
+            tokio::join!(starting.initialize(&free), change);
+            if !changes {
+                assert_eq!(provider.repository().readiness(), Readiness::Ready, "{mode:?}");
+                let found = provider.resolve_string_value("dish", &free).await.unwrap().value;
+                assert_eq!(found, "stored for plan=free,userkey=lingling", "{mode:?}");
+                continue;
+            }
+            assert_eq!(provider.repository().readiness(), Readiness::NotReady, "{mode:?}");
+            assert!(provider.resolve_string_value("dish", &paid).await.is_err(), "{mode:?}");
+            let repository = provider.repository().clone();
+            eventually("the paid plan's features", || repository.readiness() == Readiness::Ready).await;
+            let found = provider.resolve_string_value("dish", &paid).await.unwrap().value;
+            assert_eq!(found, "for plan=paid,userkey=lingling", "{mode:?}");
+        }
+    }
 }
 
 /// Edge takes an event id to mean that everything up to it has arrived.
