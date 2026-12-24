@@ -167,7 +167,7 @@ impl FeatureUpdater {
         let response = match request.send().await {
             Ok(response) => response,
             Err(error) => {
-                return UpdateResult { outcome: UpdateOutcome::Failed(describe(&error)), status: None }
+                return UpdateResult { outcome: UpdateOutcome::Failed(describe(error)), status: None }
             }
         };
         let status = response.status().as_u16();

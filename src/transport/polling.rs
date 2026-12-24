@@ -10,7 +10,7 @@ use reqwest::StatusCode;
 use serde_json::Value;
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
-use tokio::time::{sleep, timeout, Instant};
+use tokio::time::{sleep, sleep_until, timeout, Instant};
 
 use super::edge::{EdgeUrl, CONTEXT_HEADER};
 use super::{ConnectMode, Transport, TransportTarget};
@@ -67,6 +67,8 @@ struct Poller {
     schedule: Mutex<Schedule>,
     /// Held while a request is made: there is one at a time.
     in_flight: tokio::sync::Mutex<()>,
+    /// The epoch of the context whose request failed, if nothing asks again by itself, as with an interval of 0.
+    gave_up: watch::Sender<Option<u64>>,
     /// Whether the transport is closed, which ends the requests made before.
     closed: watch::Sender<bool>,
 }
@@ -91,6 +93,7 @@ impl PollingTransport {
                 ended: (0, 0),
             }),
             in_flight: tokio::sync::Mutex::default(),
+            gave_up: watch::Sender::new(None),
             closed: watch::Sender::new(false),
         }))
     }
@@ -133,6 +136,7 @@ impl Poller {
             return;
         }
 
+        self.gave_up.send_replace(None);
         let started = Instant::now();
         let context = self.repository.context();
         let mut status = self.repository.watch();
@@ -168,8 +172,21 @@ impl Poller {
             Err(error) => {
                 log::warn!("could not fetch the features: {error}");
                 schedule.fresh_until = Some(Instant::now() + schedule.interval);
+                if self.configured.is_zero() {
+                    self.gave_up.send_replace(Some(context.epoch));
+                }
             }
         }
+    }
+
+    /// When a request for the current context that failed can be made again, or an interval from now if none has ended.
+    fn next_try(&self) -> Instant {
+        let epoch = self.repository.status().epoch;
+        let schedule = self.schedule();
+        let (count, ended_epoch) = schedule.ended;
+        let now = Instant::now();
+        let ended = schedule.fresh_until.filter(|until| count > 0 && ended_epoch == epoch && *until > now);
+        ended.unwrap_or(now + schedule.interval)
     }
 
     /// Each wait begins when the last poll ended, so a slow server is never polled faster than the interval.
@@ -190,6 +207,34 @@ impl Poller {
     }
 }
 
+impl PollingTransport {
+    /// Asks again, at most once an interval, for as long as this is polled: for something that waits for features, as
+    /// nothing else may ask when polling is passive. It never ends.
+    pub(crate) async fn keep_asking(&self) {
+        if !self.0.passive || self.0.configured.is_zero() {
+            return std::future::pending().await;
+        }
+        loop {
+            sleep_until(self.0.next_try()).await;
+            self.refresh_if_stale().await;
+        }
+    }
+
+    /// Waits until the request for the current context has failed and nothing asks again by itself.
+    pub(crate) async fn gives_up(&self) {
+        let mut gave_up = self.0.gave_up.subscribe();
+        let current = |epoch: &Option<u64>| *epoch == Some(self.0.repository.status().epoch);
+        if gave_up.wait_for(current).await.is_err() {
+            std::future::pending().await // it is not dropped while this has it
+        }
+    }
+
+    /// Whether nothing asks again by itself after a request that failed.
+    pub(crate) fn asks_once(&self) -> bool {
+        self.0.configured.is_zero()
+    }
+}
+
 #[async_trait]
 impl Transport for PollingTransport {
     async fn start(&self) {
@@ -198,7 +243,8 @@ impl Transport for PollingTransport {
         if schedule.closed {
             return;
         }
-        // a context's request may have been made already, or be under way
+        self.0.gave_up.send_replace(None); // this asks again
+                                           // a context's request may have been made already, or be under way
         let first = Request::Context { ended: schedule.ended.0 };
         if poller.passive {
             tokio::spawn(async move { poller.request(first).await });
@@ -252,10 +298,13 @@ pub(crate) fn store_etag(stored: &StoredEtag, epoch: u64, etag: Option<String>) 
     *stored.lock().unwrap_or_else(PoisonError::into_inner) = etag.map(|etag| (epoch, etag));
 }
 
-/// An error with its causes: reqwest's own message leaves out what went wrong.
-pub(crate) fn describe(error: &reqwest::Error) -> String {
-    let mut text = error.to_string();
-    let mut cause = std::error::Error::source(error);
+/// An error with its causes: reqwest's own message leaves out what went wrong, and has the whole URL, which can hold an
+/// API key, a password or the user's context. This has only its host (`request_url.in_logs`).
+pub(crate) fn describe(error: reqwest::Error) -> String {
+    let host = error.url().map(|url| format!("{}: ", url.origin().ascii_serialization()));
+    let error = error.without_url();
+    let mut text = format!("{}{error}", host.unwrap_or_default());
+    let mut cause = std::error::Error::source(&error);
     while let Some(error) = cause {
         text = format!("{text}: {error}");
         cause = error.source();
@@ -334,7 +383,7 @@ impl Fetch for EdgeFetch {
         if let Some(etag) = etag {
             request = request.header(IF_NONE_MATCH, etag);
         }
-        let response = request.send().await.map_err(|error| describe(&error))?;
+        let response = request.send().await.map_err(describe)?;
 
         let status = response.status();
         match status.as_u16() {
@@ -351,7 +400,7 @@ impl Fetch for EdgeFetch {
         }
 
         let etag = response.headers().get(ETAG).and_then(|etag| etag.to_str().ok()).map(Into::into);
-        let body = response.bytes().await.map_err(|error| describe(&error))?;
+        let body = response.bytes().await.map_err(describe)?;
         let body: Value = serde_json::from_slice(&body).map_err(|error| format!("invalid JSON: {error}"))?;
         let environments = body.as_array().ok_or("the response is not a list of environments")?;
         let features = features_of(environments)?;

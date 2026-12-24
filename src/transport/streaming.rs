@@ -220,7 +220,7 @@ impl Streamer {
         };
         let response = match response {
             Ok(response) => response,
-            Err(error) => return End::NotOpened(describe(&error)),
+            Err(error) => return End::NotOpened(describe(error)),
         };
         if response.status() != 200 {
             return End::Status(response.status().as_u16());
@@ -244,7 +244,7 @@ impl Streamer {
             };
             let bytes = match chunk {
                 Some(Ok(bytes)) => bytes,
-                Some(Err(error)) => return End::Closed { bye: false, reason: describe(&error) },
+                Some(Err(error)) => return End::Closed { bye: false, reason: describe(error) },
                 None => return End::Closed { bye: false, reason: "the stream ended".into() },
             };
             for event in parser.push(&bytes) {
