@@ -210,7 +210,7 @@ impl FeatureHubProviderBuilder {
     ///
     /// Do not give it `x-featurehub`, `If-None-Match` or `Last-Event-ID` as default headers. They would be sent
     /// whenever the SDK has no value of its own for them, which it cannot prevent, and could hold back updates or get
-    /// another user's values.
+    /// another context's values.
     pub fn http_client(mut self, client: reqwest::Client) -> Self {
         self.http_client = Some(client);
         self

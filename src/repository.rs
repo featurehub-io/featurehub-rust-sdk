@@ -92,6 +92,11 @@ pub(crate) struct Status {
 }
 
 impl Status {
+    /// The features held are the last context's: the new one's full set, which replaces them, has not arrived.
+    fn holds_the_last_contexts(&self) -> bool {
+        self.has_features && self.awaiting_context
+    }
+
     /// Nothing will bring the features up to date again.
     pub(crate) fn stopped(&self) -> bool {
         self.connection_failed || self.environment_stale
@@ -405,11 +410,12 @@ impl FeatureRepository {
         let mut events = vec![RepositoryEvent::FeatureReceived(feature.clone(), source)];
         let before = state.features.clone();
         let renamed = held_under_another_key(&before, &feature);
-        let accepted = before
-            .get(&feature.key)
-            .into_iter()
-            .chain(renamed)
-            .all(|held| replaces(&feature, held) && !out_of_date(&feature, held, from_source, fetched));
+        // the full set on its way has it too
+        let accepted =
+            !state.status.holds_the_last_contexts()
+                && before.get(&feature.key).into_iter().chain(renamed).all(|held| {
+                    replaces(&feature, held) && !out_of_date(&feature, held, from_source, fetched)
+                });
         if accepted {
             let mut set = (*before).clone();
             if let Some(renamed) = renamed {
@@ -452,7 +458,7 @@ impl FeatureRepository {
         let deleted = before.values().find(|feature| id == Some(feature.id.as_str())).or_else(|| {
             before.get(key.unwrap_or_default()).filter(|feature| id.is_none() || feature.id.is_empty())
         });
-        if let Some(deleted) = deleted {
+        if let Some(deleted) = deleted.filter(|_| !state.status.holds_the_last_contexts()) {
             let mut set = (*before).clone();
             set.remove(&deleted.key);
             events.extend(changes(&before, &set, state.status.awaiting_context));
@@ -547,7 +553,7 @@ impl FeatureRepository {
 
 /// Fills a [`FeatureRepository`] for one context: the one there was when [`FeatureRepository::receiver`] gave it.
 ///
-/// Another request's features may be for another user, so once the context has changed everything given to it is
+/// An earlier request's features are from before the change, so once the context has changed everything given to it is
 /// ignored. Each method gives `false` if so: the request can be abandoned.
 #[derive(Clone)]
 pub struct ContextReceiver {

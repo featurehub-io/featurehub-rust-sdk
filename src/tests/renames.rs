@@ -319,11 +319,11 @@ async fn a_renamed_feature_keeps_its_key_when_a_store_has_another_with_it() {
 #[test]
 fn a_kept_feature_is_never_another_contexts() {
     let repository = FeatureRepository::new();
-    repository.change_context("userkey=ling", Default::default());
+    repository.change_context("city=bangkok", Default::default());
     repository.set_features(vec![typed(&named("1", "always-wonder", 1))], Source::FeatureHub);
-    repository.change_context("userkey=orm", Default::default());
+    repository.change_context("city=isaan", Default::default());
     repository.set_features(vec![typed(&named("1", "keep-silent", 1))], Source::Store("juad"));
-    let features = repository.view_for("userkey=orm").unwrap();
+    let features = repository.view_for("city=isaan").unwrap();
     assert_eq!(features.keys().collect::<Vec<_>>(), ["keep-silent"]);
 }
 

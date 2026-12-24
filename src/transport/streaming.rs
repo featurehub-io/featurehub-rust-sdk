@@ -98,8 +98,9 @@ enum Next {
 #[derive(Default)]
 struct LastEventId {
     id: Option<String>,
-    /// An event could not be read, so no id is kept until every feature has arrived again.
-    lost_event: bool,
+    /// An event could not be read, or was not applied because a new context's full set had not arrived: no id is kept
+    /// until every feature has arrived, as Edge would take it that everything before it had.
+    needs_full_set: bool,
 }
 
 /// What a connection leaves for those after it.
@@ -126,7 +127,8 @@ impl Streamer {
             let context = self.target.repository.context();
             if epoch.replace(context.epoch) != Some(context.epoch) {
                 // they belong to the last context: this one's connection finds out for itself
-                progress.last_event = LastEventId::default();
+                let needs_full_set = self.target.repository.status().awaiting_context;
+                progress.last_event = LastEventId { id: None, needs_full_set };
                 failures = 0;
             }
             let new_context = |status: &crate::repository::Status| status.epoch != context.epoch;
@@ -279,13 +281,13 @@ fn handle(
         Applied::Stop => return Next::Stop,
         Applied::Unreadable => {
             // the next connection asks for every feature: an id would say this event had been received
-            *last_event = LastEventId { id: None, lost_event: true };
+            *last_event = LastEventId { id: None, needs_full_set: true };
             return Next::Continue;
         }
-        Applied::FullSet => last_event.lost_event = false,
+        Applied::FullSet => last_event.needs_full_set = false,
         Applied::Other => {}
     }
-    if let (Some(id), false) = (event.id, last_event.lost_event) {
+    if let (Some(id), false) = (event.id, last_event.needs_full_set) {
         last_event.id = Some(id);
     }
     let known = ["ack", "features", "feature", "delete_feature", "config", "bye"];

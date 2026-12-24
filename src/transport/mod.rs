@@ -134,8 +134,9 @@ pub struct TransportTarget {
 /// source has rejected you for good. A lost connection that you are going to restore needs no call.
 ///
 /// If the source is sent the context, take a [`receiver`](FeatureRepository::receiver) for each request or connection
-/// instead: it has the context to send, and the same methods. What arrives after the context has changed is another
-/// user's, and only a receiver can tell. Anything given to the repository itself is taken to be the current context's.
+/// instead: it has the context to send, and the same methods. What arrives for the context there was before a change no
+/// longer applies, and only a receiver can tell. Anything given to the repository itself is taken to be the current
+/// context's.
 #[async_trait]
 pub trait Transport: Send + Sync + 'static {
     /// Begins fetching. It may return before any features have arrived.
