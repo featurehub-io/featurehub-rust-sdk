@@ -145,3 +145,45 @@ async fn the_snapshot_client_retries_429_but_not_other_rejections() {
     let missing = provider.resolve_string_value("tofu", &EvaluationContext::default()).await;
     assert_eq!(missing.unwrap_err().code, EvaluationErrorCode::FlagNotFound);
 }
+
+/// A 304 to a first request would leave the client with no features.
+#[tokio::test]
+async fn the_snapshot_client_never_sends_the_applications_own_etag() {
+    for name in ["If-None-Match", "if-none-match"] {
+        let server = Server::start(|asked| match asked.header("if-none-match") {
+            Some("\"pinned\"") => Answer::status(304),
+            _ => Answer::text(json!({"features": dish()}).to_string()).header("etag", "\"kwong\""),
+        })
+        .await;
+        let builder = builder().features_url(&server.url).header(name, "\"pinned\"").send_context(true);
+        let provider = initialised(builder.poll_interval(millis(40))).await;
+        assert!(provider.repository().status().has_features, "{name}");
+        server.wait_for(2).await;
+        provider.set_context(&EvaluationContext::default().with_custom_field("city", "isaan")).await.unwrap();
+        let count = server.count();
+        let asked = server.wait_for(count + 1).await;
+        for (index, asked_for) in asked.iter().enumerate() {
+            let first = index == 0 || asked[index - 1].query != asked_for.query;
+            let expected = if first { None } else { Some("\"kwong\"") };
+            assert_eq!(asked_for.header("if-none-match"), expected, "{name}, request {}", index + 1);
+        }
+    }
+}
+
+/// Snapshots are of the repository's features, so a store's copy from before a rename is not in them either.
+#[tokio::test]
+async fn a_stores_old_copy_is_not_in_a_snapshot() {
+    let feature = |key: &str| FeatureState::new("1", key, 1, FeatureType::String).with_value("mango");
+    for single in [false, true] {
+        let provider = builder().store(LocalYamlStore::with_file("none.yaml")).build().unwrap();
+        let repository = provider.repository();
+        repository.set_features(vec![feature("always-wonder")], Source::FeatureHub);
+        if single {
+            repository.set_feature(feature("keep-silent"), Source::Store("juad"));
+        } else {
+            repository.set_features(vec![feature("keep-silent")], Source::Store("juad"));
+        }
+        let snapshot = serde_json::to_string(&provider.feature_snapshot(None, true).unwrap()).unwrap();
+        assert!(snapshot.contains("always-wonder") && !snapshot.contains("keep-silent"), "{snapshot}");
+    }
+}
