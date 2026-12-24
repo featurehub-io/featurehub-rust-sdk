@@ -548,6 +548,82 @@ async fn nothing_is_requested_after_closing() {
     assert_eq!(server.count(), 0);
 }
 
+/// Closing ends every wait there is, rather than leaving each to its limit (`providers.context_change.limit`).
+#[tokio::test]
+async fn closing_ends_what_is_waiting_for_features() {
+    for mode in [ConnectMode::Streaming, ConnectMode::ActivePolling, ConnectMode::PassivePolling] {
+        for starting in [true, false] {
+            let server = Server::start(move |asked| {
+                let features = json!([string("dish", 1, "tofu")]);
+                if starting || asked.number > 1 {
+                    Answer::never()
+                } else if asked.path.starts_with("/features/") {
+                    Answer::events(vec![(Duration::ZERO, event("features", None, &features))], true)
+                } else {
+                    Answer::features(features)
+                }
+            })
+            .await;
+            let builder = edge(&server, SERVER_KEY).mode(mode).poll_interval(Duration::from_secs(60));
+            let provider = builder.build().unwrap();
+            let what = format!("{mode:?} {starting}");
+            if !starting {
+                provider.clone().initialize(&in_city("bangkok")).await;
+            }
+            let mut events = provider.events();
+            let close = async {
+                server.wait_for(if starting { 1 } else { 2 }).await;
+                tokio::time::sleep(millis(50)).await;
+                provider.close();
+                Instant::now()
+            };
+            let closed = if starting {
+                let mut connecting = provider.clone();
+                let bangkok = in_city("bangkok");
+                tokio::join!(connecting.initialize(&bangkok), close).1
+            } else {
+                // the last waits for its turn behind the others
+                let isaan = in_city("isaan");
+                let (changed, found, queued, closed) = tokio::join!(
+                    provider.set_context(&isaan),
+                    read(&provider, "isaan"),
+                    read(&provider, "ubon"),
+                    close
+                );
+                let not_ready = EvaluationErrorCode::ProviderNotReady;
+                assert_eq!(error_code(changed), not_ready, "{what}");
+                assert_eq!((found, queued), (Err(not_ready.clone()), Err(not_ready)), "{what}");
+                closed
+            };
+            assert!(closed.elapsed() < Duration::from_secs(1), "{what}: {:?}", closed.elapsed());
+            assert!(events.try_recv().is_err(), "{what}: it was closed, which is not an error");
+        }
+    }
+}
+
+/// A closed provider is finished: it cannot be started again, and what its connection still says is not reported.
+#[tokio::test]
+async fn a_closed_provider_emits_nothing_more() {
+    let server = Server::start(evaluated).await;
+    let provider = initialised(once(&server, CLIENT_KEY)).await;
+    let mut events = provider.events();
+    provider.close();
+    provider.repository().connection_failed();
+    let started = Instant::now();
+    provider.clone().initialize(&EvaluationContext::default()).await;
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(events.try_recv().is_err());
+    assert_eq!(provider.status(), ProviderStatus::NotReady);
+    assert_eq!(server.count(), 1);
+
+    // one that takes its place has features and events of its own
+    let next = initialised(once(&server, CLIENT_KEY)).await;
+    let mut events = next.events();
+    provider.repository().mark_environment_stale();
+    assert!(events.try_recv().is_err());
+    assert_eq!(next.status(), ProviderStatus::Ready);
+}
+
 /// Holds nothing, and counts how often it is closed.
 struct EmptyShelf(Arc<AtomicUsize>);
 
