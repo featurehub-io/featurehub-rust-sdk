@@ -436,6 +436,52 @@ async fn the_sdks_headers_replace_the_http_clients_defaults() {
     }
 }
 
+/// One user's plan goes from free to paid and back (`transport.context_of_features.changed_back`): what was asked for
+/// the first time it was free is not used, though the context looks the same.
+#[tokio::test]
+async fn a_late_answer_from_before_a_context_was_changed_back_is_not_used() {
+    let plan = |plan: &str| {
+        EvaluationContext::default().with_targeting_key("lingling").with_custom_field("plan", plan)
+    };
+    for mode in MODES {
+        let server = Server::start(|asked| {
+            let (version, value, wait) = match asked.number {
+                1 => (9, "asked for first", 150),
+                2 => (5, "paid", 3000),
+                _ => (1, "asked for last", 300),
+            };
+            let features = json!([string("dish", version, value)]);
+            let answer = if asked.path == "/features" {
+                Answer::features(features)
+            } else {
+                Answer::events(vec![(Duration::ZERO, event("features", None, &features))], true)
+            };
+            answer.after(millis(wait))
+        })
+        .await;
+        let provider = fetching(&server, mode);
+        let connecting = tokio::spawn({
+            let (mut provider, free) = (provider.clone(), plan("free"));
+            async move { provider.initialize(&free).await }
+        });
+        server.wait_for(1).await;
+        let paid = tokio::spawn({
+            let (provider, paid) = (provider.clone(), plan("paid"));
+            async move { provider.set_context(&paid).await }
+        });
+        server.wait_for(2).await;
+        paid.abort(); // it would wait for its features, and the next change for it
+        let _ = paid.await;
+        provider.set_context(&plan("free")).await.unwrap();
+        let found = provider.resolve_string_value("dish", &plan("free")).await.unwrap().value;
+        assert_eq!(found, "asked for last", "{mode:?}");
+        connecting.await.unwrap();
+        let asked = server.asked();
+        assert_eq!(asked.len(), 3, "{mode:?}");
+        assert_eq!(header_of(&asked[0]), header_of(&asked[2]), "{mode:?}");
+    }
+}
+
 /// The last context's value must not stay because its version is higher (conformance `new-context-older-version`).
 #[test]
 fn a_new_contexts_first_features_replace_those_held_whatever_the_versions() {
