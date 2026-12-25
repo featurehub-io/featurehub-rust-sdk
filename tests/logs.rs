@@ -88,7 +88,10 @@ async fn use_provider(builder: FeatureHubProviderBuilder) {
         hear(format!("{error:?}"));
     }
     while let Ok(event) = events.try_recv() {
-        hear(format!("{event:?}"));
+        // the keys of the flags that changed are the answer's own, whatever they are, and not a message
+        if !matches!(event, ProviderEvent::ConfigurationChanged { .. }) {
+            hear(format!("{event:?}"));
+        }
     }
 }
 
@@ -104,6 +107,15 @@ async fn nothing_logged_or_reported_has_a_secret() {
     for page in [
         "GET URL",
         r#""URL""#,
+        r#"{"id":"URL","key":"dish","version":1,"type":"STRING","value":"tofu"}"#,
+        r#"{"id":"1","key":"URL","version":1,"type":"STRING","value":"tofu"}"#,
+        r#"{"id":"1","key":"dish","version":1,"type":"STRING","value":"URL"}"#,
+        r#"{"id":"1","key":"dish","version":1,"type":"STRING","value":"tofu","l":"URL"}"#,
+        r#"{"key":"URL","version":1,"type":"STRING","value":"tofu","l":false}"#,
+        r#"{"id":"1","version":1,"type":"STRING","value":"URL","l":false}"#,
+        r#"{"id":"1","key":"URL","type":"STRING","value":"tofu","l":false}"#,
+        r#"{"id":"1","key":"URL","version":1,"value":"tofu","l":false}"#,
+        r#"{"id":"1","key":"URL","version":1,"type":"STRING","l":false}"#,
         r#"{"id":"1","key":"dish","version":"URL","type":"STRING"}"#,
         r#"{"id":"1","key":"dish","version":1,"type":"URL"}"#,
         r#"{"id":"1","key":"dish","version":1,"type":"STRING","strategies":"URL"}"#,

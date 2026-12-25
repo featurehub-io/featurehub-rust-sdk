@@ -78,6 +78,54 @@ async fn every_requests_sha_is_of_its_own_context() {
     }
 }
 
+/// The requests made, each checked to be for this context and no other.
+fn all_for<'a>(asked: &'a [Asked], header: &str, what: &str) -> &'a [Asked] {
+    let sha = format!("contextSha={}", context_sha(header));
+    for asked in asked {
+        assert_eq!(header_of(asked), header, "{what}");
+        assert!(asked.query.split('&').any(|part| part == sha), "{what}: {asked:?}");
+    }
+    asked
+}
+
+/// Conformance `first-request-has-context`.
+#[tokio::test]
+async fn the_first_request_is_the_only_one_and_has_the_context() {
+    for mode in MODES {
+        for interval in [Duration::ZERO, Duration::from_secs(60)] {
+            for (context, header) in [(in_city("isaan"), "city=isaan"), (Default::default(), "")] {
+                let what = format!("{mode:?}, {interval:?}, {header:?}");
+                let server = Server::start(|asked| served(asked, None, 200).after(millis(100))).await;
+                let builder = edge(&server, SERVER_KEY).mode(mode).poll_interval(interval);
+                let provider = builder.build().unwrap();
+                provider.clone().initialize(&context).await;
+                let found = provider.resolve_string_value("dish", &context).await.unwrap().value;
+                assert_eq!(found, format!("for {header}"), "{what}");
+                tokio::time::sleep(millis(50)).await;
+                assert_eq!(all_for(&server.asked(), header, &what).len(), 1, "{what}");
+            }
+        }
+    }
+}
+
+/// Conformance `first-request-has-context`: a flag that is resolved too early does not ask for nobody's features.
+#[tokio::test]
+async fn resolving_before_initialisation_makes_no_request() {
+    for mode in MODES {
+        let server = Server::start(|asked| served(asked, None, 200).after(millis(100))).await;
+        let builder = edge(&server, SERVER_KEY).mode(mode).poll_interval(Duration::from_secs(60));
+        let provider = builder.build().unwrap();
+        let isaan = in_city("isaan");
+        let early = provider.resolve_string_value("dish", &isaan).await.unwrap_err();
+        assert_eq!(early.code, open_feature::EvaluationErrorCode::ProviderNotReady, "{mode:?}");
+        assert_eq!(server.count(), 0, "{mode:?}");
+        provider.clone().initialize(&isaan).await;
+        let found = provider.resolve_string_value("dish", &isaan).await.unwrap().value;
+        assert_eq!(found, "for city=isaan", "{mode:?}");
+        assert_eq!(all_for(&server.asked(), "city=isaan", &format!("{mode:?}")).len(), 1, "{mode:?}");
+    }
+}
+
 /// What ends a source for good.
 const ENDS: [&str; 3] = ["403", "236", "failure"];
 
@@ -573,8 +621,7 @@ impl FeatureStore for SlowShelf {
     }
 }
 
-/// What a store loads is of the context it was loaded for (feature-store.yaml
-/// `local_storage_store.context_changed_while_attaching`).
+/// A store that says which context its features are for has them ignored if the context has changed.
 #[tokio::test]
 async fn a_stores_features_are_not_a_context_that_changed_while_it_was_attaching() {
     let plan = |plan: &str| {

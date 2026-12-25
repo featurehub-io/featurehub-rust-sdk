@@ -50,6 +50,37 @@ async fn one_that_waits_asks_again_after_an_interval() {
     assert!(gaps.iter().all(|gap| (interval..interval * 2).contains(gap)), "{gaps:?}");
 }
 
+/// Conformance `passive-asks-again`: FeatureHub's `pollInterval` is the interval that has to pass after a failure.
+#[tokio::test]
+async fn after_a_failure_featurehubs_own_interval_has_to_pass() {
+    let server = Server::start(|asked| {
+        if asked.number == 2 {
+            return Answer::status(503);
+        }
+        let paid = asked.header("x-featurehub").unwrap_or_default().contains("plan=paid");
+        let features = json!([string("dish", 1, if paid { "paid" } else { "free" })]);
+        Answer::text(json!([{"id": "isaan", "features": features, "pollInterval": 1}]).to_string())
+    })
+    .await;
+    let builder = edge(&server, SERVER_KEY).mode(ConnectMode::PassivePolling).poll_interval(millis(100));
+    let mut builder = builder.wait_for_ready(millis(300));
+    builder.limits.min_server_interval = Duration::from_secs(1);
+    let provider = builder.build().unwrap();
+    provider.clone().initialize(&on_plan("free")).await;
+    // each waits for longer than the configured interval
+    for _ in 0..2 {
+        assert_eq!(read(&provider, "paid").await, NOT_READY);
+        assert_eq!(server.count(), 2);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while read(&provider, "paid").await != Ok("paid".into()) {
+        assert!(Instant::now() < deadline, "it never asked again");
+    }
+    assert_eq!(server.count(), 3);
+    let gap = server.gaps()[1];
+    assert!((Duration::from_secs(1)..millis(1900)).contains(&gap), "{gap:?}");
+}
+
 /// Initialisation waits for features too.
 #[tokio::test]
 async fn an_initialisation_that_waits_asks_again_after_an_interval() {
