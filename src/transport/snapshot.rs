@@ -148,6 +148,7 @@ mod tests {
             r#"{"features":null}"#,
             r#"{"features":[{"id":"fv","key":"tofu","type":"STRING"}]}"#,
             r#"[{"id":"fv","key":"tofu","version":null,"type":"STRING"}]"#,
+            r#"[{"id":"fv","key":"tofu","version":"5","type":"STRING"}]"#,
         ] {
             assert!(decode(invalid.as_bytes()).is_err(), "{invalid}");
         }

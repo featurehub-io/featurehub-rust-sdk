@@ -133,6 +133,42 @@ async fn passive_polling_fetches_only_as_flags_are_resolved() {
     assert_eq!(read().await, "mango 4");
 }
 
+/// Conformance `version-not-a-number`: such a feature is skipped, and the others are applied. (All of a
+/// snapshot is refused instead: `feature_snapshot.decoding.errors`.)
+#[tokio::test]
+async fn a_feature_whose_version_is_not_a_number_is_skipped() {
+    for version in [json!("kwong"), json!("5"), json!(true), json!({}), json!([5]), Value::Null] {
+        let mut invalid = string("orm", 1, "tofu");
+        invalid["version"] = version.clone();
+        let features = json!([invalid, string("ling", 2, "char-siu")]);
+        let server = Server::start({
+            let features = features.clone();
+            move |asked| match asked.path.as_str() {
+                "/features" => Answer::features(features.clone()),
+                _ => Answer::events(vec![(Duration::ZERO, event("features", None, &features))], true),
+            }
+        })
+        .await;
+        for builder in [
+            edge(&server, CLIENT_KEY).poll_interval(Duration::ZERO),
+            edge(&server, CLIENT_KEY).mode(ConnectMode::Streaming),
+        ] {
+            let provider = started(builder).await;
+            let repository = provider.repository();
+            assert_eq!(value(&provider, "ling").as_deref(), Some("char-siu"), "{version}");
+            assert_eq!(repository.features().len(), 1, "{version}");
+            // nor does a single one change anything, new or held
+            for key in ["orm", "ling"] {
+                let mut single = string(key, 9, "juad");
+                single["version"] = version.clone();
+                assert!(repository.apply_event("feature", &single.to_string()));
+            }
+            assert_eq!(value(&provider, "ling").as_deref(), Some("char-siu"), "{version}");
+            assert_eq!(repository.features().len(), 1, "{version}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn invalid_bodies_change_nothing_and_are_tried_again() {
     let bodies = [
