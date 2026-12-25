@@ -184,6 +184,19 @@ async fn keys_are_compared_exactly_and_an_empty_one_is_none() {
     }
 }
 
+/// Used directly, a context with no attributes at all is an anonymous user's (`one_user_enforced.no_attributes`).
+#[tokio::test]
+async fn a_context_with_no_attributes_makes_the_user_anonymous() {
+    let server = Server::start(evaluated).await;
+    let provider = edge(&server, SERVER_KEY).poll_interval(millis(0)).build().unwrap();
+    provider.set_context(&nobody()).await.unwrap();
+    assert_refused(provider.set_context(&user("lingling")).await, "signing in");
+    provider.clone().initialize(&user("lingling")).await;
+    assert_refused(read(&provider, &user("lingling")).await, "signing in, initialised with a key");
+    assert_eq!(read(&provider, &nobody()).await.unwrap(), "no context");
+    assert_eq!(server.count(), 1);
+}
+
 #[tokio::test]
 async fn a_resolution_that_is_not_ready_says_who_the_user_is() {
     // before there are any features, and while a new context's are awaited

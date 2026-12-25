@@ -117,6 +117,8 @@ struct Inner {
     events: Arc<Events>,
     _subscription: RepositorySubscription,
     started: AtomicBool,
+    /// Whether the context the provider is initialised with is known: a source that is sent it is asked nothing before.
+    context_known: AtomicBool,
     /// Whether the provider is closed, which ends what is waiting.
     closed: watch::Sender<bool>,
     /// The one user of a source that is sent the context, once it is known: their key, or none if they have none.
@@ -243,6 +245,7 @@ impl FeatureHubProvider {
             events,
             _subscription: subscription,
             started: AtomicBool::new(false),
+            context_known: AtomicBool::new(false),
             closed: watch::Sender::new(false),
             user: Mutex::default(),
             turn: tokio::sync::Mutex::default(),
@@ -414,6 +417,7 @@ impl FeatureHubProvider {
                     Err(error) => log::warn!("the global evaluation context is not used: {error}"),
                 }
             }
+            self.0.context_known.store(true, Ordering::SeqCst);
             if let Err(error) = self.start(deadline).await {
                 if error.is_panic() {
                     std::panic::resume_unwind(error.into_panic()); // a store's own, which the application is to see
@@ -586,7 +590,9 @@ impl FeatureHubProvider {
         if let (true, Ok(context)) = (*sends_context, &context) {
             self.check_user(context)?; // before anything is asked for
         }
-        if let Some(transport) = transport {
+        // before then, it would be for nobody (`first_request`)
+        let may_ask = !*sends_context || self.0.context_known.load(Ordering::SeqCst);
+        if let (Some(transport), true) = (transport, may_ask) {
             let _ = self.unless_closed(timeout_at(deadline, transport.refresh_if_stale())).await?;
         }
 
