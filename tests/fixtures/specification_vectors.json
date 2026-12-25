@@ -258,6 +258,51 @@
     },
     {
       "type": "SEMANTIC_VERSION",
+      "conditional": "INCLUDES",
+      "values": [
+        "^1.2+build"
+      ],
+      "supplied": "1.3.0",
+      "result": true
+    },
+    {
+      "type": "SEMANTIC_VERSION",
+      "conditional": "INCLUDES",
+      "values": [
+        "^1.2+build"
+      ],
+      "supplied": "2.0.0",
+      "result": false
+    },
+    {
+      "type": "SEMANTIC_VERSION",
+      "conditional": "INCLUDES",
+      "values": [
+        "* || >=1.2.3-beta"
+      ],
+      "supplied": "1.2.3-beta",
+      "result": false
+    },
+    {
+      "type": "SEMANTIC_VERSION",
+      "conditional": "INCLUDES",
+      "values": [
+        ">=0.0.0 || >=1.2.3-beta"
+      ],
+      "supplied": "1.2.3-beta",
+      "result": false
+    },
+    {
+      "type": "SEMANTIC_VERSION",
+      "conditional": "INCLUDES",
+      "values": [
+        ">=1.2.3-beta || ^3.0.0"
+      ],
+      "supplied": "1.2.3-beta",
+      "result": true
+    },
+    {
+      "type": "SEMANTIC_VERSION",
       "conditional": "EXCLUDES",
       "values": [
         "1.x || >=3.0.0"

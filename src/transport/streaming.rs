@@ -228,7 +228,8 @@ impl Streamer {
         if let Some(content_type) = response.headers().get(CONTENT_TYPE) {
             let content_type = String::from_utf8_lossy(content_type.as_bytes()).to_ascii_lowercase();
             if content_type.split(';').next().map(str::trim) != Some("text/event-stream") {
-                return End::NotOpened(format!("the response is {content_type}, not an event stream"));
+                // without what it is: a proxy's own words can repeat the URL (`request_url.in_logs`)
+                return End::NotOpened("the response is not an event stream: check its Content-Type".into());
             }
         }
 
