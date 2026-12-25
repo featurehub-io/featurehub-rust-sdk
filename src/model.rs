@@ -98,13 +98,16 @@ impl FeatureState {
         self
     }
 
-    /// Same version, value, strategy, id and type: not a change.
+    /// Same version, value, lock, strategy, id, key, type and strategies: not a change.
     pub(crate) fn same_as(&self, other: &Self) -> bool {
         self.version == other.version
             && self.value == other.value
+            && self.locked == other.locked
             && self.strategy_id == other.strategy_id
             && self.id == other.id
+            && self.key == other.key
             && self.feature_type == other.feature_type
+            && self.strategies == other.strategies
     }
 }
 
@@ -169,6 +172,17 @@ fn text<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> 
     Ok(Value::deserialize(deserializer)?.as_str().unwrap_or_default().to_owned())
 }
 
+/// Why a feature could not be read, without what was there instead: serde quotes it, and an error page can repeat the
+/// request's URL, which can hold an API key or the user's context.
+pub(crate) fn why_invalid(error: &serde_json::Error) -> String {
+    let text = error.to_string();
+    match text.rsplit_once(", expected ") {
+        _ if text.starts_with("missing field") => text,
+        Some((_, expected)) => format!("something in it is not {expected}"),
+        None => "something in it is not valid".into(),
+    }
+}
+
 /// Any JSON number, truncated to an integer.
 fn truncated<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
     let number = serde_json::Number::deserialize(deserializer)?;
@@ -217,6 +231,19 @@ mod tests {
             json!({"id": "fv", "key": "tofu", "version": 1, "type": null}),
         ] {
             assert!(serde_json::from_value::<FeatureState>(feature).is_err());
+        }
+    }
+
+    #[test]
+    fn why_a_feature_is_invalid_does_not_say_what_was_there() {
+        let why = |feature| why_invalid(&serde_json::from_value::<FeatureState>(feature).unwrap_err());
+        assert!(why(json!({"id": "fv", "key": "tofu", "type": "STRING"})).contains("missing field `version`"));
+        assert_eq!(why(json!("char-siu, expected char-siu")), "something in it is not struct FeatureState");
+        for hidden in [
+            json!({"id": "fv", "key": "tofu", "type": "char-siu", "version": 1}),
+            json!({"id": "fv", "key": "tofu", "type": "STRING", "version": "char-siu"}),
+        ] {
+            assert!(!why(hidden).contains("char-siu"));
         }
     }
 

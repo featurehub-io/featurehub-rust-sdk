@@ -1,5 +1,5 @@
 {
-  "spec": "rollout-strategies.yaml 2.1.0",
+  "spec": "rollout-strategies.yaml 2.1.2",
   "matchers": [
     {
       "type": "STRING",
@@ -255,6 +255,51 @@
       ],
       "supplied": "1.2.3",
       "result": false
+    },
+    {
+      "type": "SEMANTIC_VERSION",
+      "conditional": "INCLUDES",
+      "values": [
+        "^1.2+build"
+      ],
+      "supplied": "1.3.0",
+      "result": true
+    },
+    {
+      "type": "SEMANTIC_VERSION",
+      "conditional": "INCLUDES",
+      "values": [
+        "^1.2+build"
+      ],
+      "supplied": "2.0.0",
+      "result": false
+    },
+    {
+      "type": "SEMANTIC_VERSION",
+      "conditional": "INCLUDES",
+      "values": [
+        "* || >=1.2.3-beta"
+      ],
+      "supplied": "1.2.3-beta",
+      "result": false
+    },
+    {
+      "type": "SEMANTIC_VERSION",
+      "conditional": "INCLUDES",
+      "values": [
+        ">=0.0.0 || >=1.2.3-beta"
+      ],
+      "supplied": "1.2.3-beta",
+      "result": false
+    },
+    {
+      "type": "SEMANTIC_VERSION",
+      "conditional": "INCLUDES",
+      "values": [
+        ">=1.2.3-beta || ^3.0.0"
+      ],
+      "supplied": "1.2.3-beta",
+      "result": true
     },
     {
       "type": "SEMANTIC_VERSION",
@@ -727,12 +772,12 @@
     },
     {
       "pattern": "^\\w$",
-      "supplied": "é",
+      "supplied": "\u00e9",
       "result": false
     },
     {
-      "pattern": "é\\b",
-      "supplied": "é",
+      "pattern": "\u00e9\\b",
+      "supplied": "\u00e9",
       "result": false
     },
     {
@@ -753,6 +798,56 @@
     {
       "pattern": "a(?=b)?",
       "supplied": "a",
+      "result": true
+    },
+    {
+      "pattern": "^\\p{L}$",
+      "supplied": "p{L}",
+      "result": true
+    },
+    {
+      "pattern": "^\\p{L}$",
+      "supplied": "o",
+      "result": false
+    },
+    {
+      "pattern": "^\\pL$",
+      "supplied": "pL",
+      "result": true
+    },
+    {
+      "pattern": "^\\p{2}$",
+      "supplied": "pp",
+      "result": true
+    },
+    {
+      "pattern": "^[\\p{L}]$",
+      "supplied": "L",
+      "result": true
+    },
+    {
+      "pattern": "^[\\p{L}]$",
+      "supplied": "o",
+      "result": false
+    },
+    {
+      "pattern": "^\\P{L}$",
+      "supplied": "P{L}",
+      "result": true
+    },
+    {
+      "pattern": "^\\P{L}$",
+      "supplied": "1",
+      "result": false
+    },
+    {
+      "pattern": "^\\k$",
+      "supplied": "k",
+      "result": true
+    },
+    {
+      "pattern": "^\\k<a>$",
+      "supplied": "k<a>",
       "result": true
     }
   ],
@@ -776,5 +871,52 @@
       "2021-05-05T23:59:59Z",
       "2021-05-05T10:00:00+23:59"
     ]
-  }
+  },
+  "unicode": [
+    {
+      "type": "STRING",
+      "conditional": "EQUALS",
+      "values": [
+        "\u00e9"
+      ],
+      "supplied": "e\u0301",
+      "result": false
+    },
+    {
+      "type": "STRING",
+      "conditional": "NOT_EQUALS",
+      "values": [
+        "\u00e9"
+      ],
+      "supplied": "e\u0301",
+      "result": true
+    },
+    {
+      "type": "STRING",
+      "conditional": "ENDS_WITH",
+      "values": [
+        "\u00e9"
+      ],
+      "supplied": "cafe\u0301",
+      "result": false
+    },
+    {
+      "type": "STRING",
+      "conditional": "STARTS_WITH",
+      "values": [
+        "e"
+      ],
+      "supplied": "e\u0301",
+      "result": true
+    },
+    {
+      "type": "STRING",
+      "conditional": "INCLUDES",
+      "values": [
+        "\u0301"
+      ],
+      "supplied": "e\u0301",
+      "result": true
+    }
+  ]
 }

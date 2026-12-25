@@ -133,6 +133,42 @@ async fn passive_polling_fetches_only_as_flags_are_resolved() {
     assert_eq!(read().await, "mango 4");
 }
 
+/// Conformance `version-not-a-number`: such a feature is skipped, and the others are applied. (All of a
+/// snapshot is refused instead: `feature_snapshot.decoding.errors`.)
+#[tokio::test]
+async fn a_feature_whose_version_is_not_a_number_is_skipped() {
+    for version in [json!("kwong"), json!("5"), json!(true), json!({}), json!([5]), Value::Null] {
+        let mut invalid = string("orm", 1, "tofu");
+        invalid["version"] = version.clone();
+        let features = json!([invalid, string("ling", 2, "char-siu")]);
+        let server = Server::start({
+            let features = features.clone();
+            move |asked| match asked.path.as_str() {
+                "/features" => Answer::features(features.clone()),
+                _ => Answer::events(vec![(Duration::ZERO, event("features", None, &features))], true),
+            }
+        })
+        .await;
+        for builder in [
+            edge(&server, CLIENT_KEY).poll_interval(Duration::ZERO),
+            edge(&server, CLIENT_KEY).mode(ConnectMode::Streaming),
+        ] {
+            let provider = started(builder).await;
+            let repository = provider.repository();
+            assert_eq!(value(&provider, "ling").as_deref(), Some("char-siu"), "{version}");
+            assert_eq!(repository.features().len(), 1, "{version}");
+            // nor does a single one change anything, new or held
+            for key in ["orm", "ling"] {
+                let mut single = string(key, 9, "juad");
+                single["version"] = version.clone();
+                assert!(repository.apply_event("feature", &single.to_string()));
+            }
+            assert_eq!(value(&provider, "ling").as_deref(), Some("char-siu"), "{version}");
+            assert_eq!(repository.features().len(), 1, "{version}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn invalid_bodies_change_nothing_and_are_tried_again() {
     let bodies = [
@@ -416,6 +452,132 @@ async fn a_silent_stream_is_opened_again_after_the_read_timeout() {
         started(edge(&server, CLIENT_KEY).reconnect_policy(quick()).read_timeout(millis(200))).await;
     server.wait_for(2).await;
     eventually("the new features", || value(&provider, "kwong-pastry").as_deref() != Some("mango 1")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_ends_a_quiet_stream_at_once() {
+    use std::sync::{Arc, OnceLock};
+    use std::time::Instant;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[derive(Clone, Copy, Debug)]
+    enum By {
+        AThread,
+        AListener,
+        Dropping,
+    }
+    for by in [By::AThread, By::AListener, By::Dropping] {
+        // sends the features, then nothing, and tells when the client hangs up
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let mut server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = [0; 4096];
+            assert!(socket.read(&mut buffer).await.unwrap() > 0);
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n";
+            let features = features_event("keep-silent", 1).1;
+            socket.write_all(format!("{head}{features}").as_bytes()).await.unwrap();
+            while socket.read(&mut buffer).await.is_ok_and(|read| read > 0) {}
+            Instant::now()
+        });
+
+        let builder = builder().host(&url).api_key(CLIENT_KEY).mode(ConnectMode::Streaming);
+        let mut provider = builder.build().unwrap();
+        let repository = Arc::downgrade(provider.repository());
+        let closed: Arc<OnceLock<(Instant, Duration)>> = Arc::default();
+        let close = {
+            let closed = closed.clone();
+            move |provider: &FeatureHubProvider| {
+                let started = Instant::now();
+                provider.close();
+                let _ = closed.set((started, started.elapsed()));
+            }
+        };
+        let subscription = matches!(by, By::AListener).then(|| {
+            let (provider, close) = (provider.clone(), close.clone());
+            repository.upgrade().unwrap().subscribe(move |_| close(&provider))
+        });
+        provider.initialize(&EvaluationContext::default()).await;
+        assert_eq!(value(&provider, "kwong-pastry").unwrap(), "mango 1", "{by:?}");
+        if !matches!(by, By::AListener) {
+            tokio::time::sleep(millis(100)).await; // the reader is waiting
+            assert!(!server.is_finished(), "{by:?}");
+        }
+        let mut provider = Some(provider);
+        match by {
+            By::AThread => {
+                let provider = provider.clone().unwrap();
+                std::thread::spawn(move || close(&provider)).join().unwrap();
+            }
+            By::AListener => {}
+            By::Dropping => {
+                let started = Instant::now();
+                provider = None;
+                let _ = closed.set((started, started.elapsed()));
+            }
+        }
+
+        let hung_up = tokio::time::timeout(Duration::from_secs(5), &mut server).await;
+        let hung_up = hung_up.unwrap_or_else(|_| panic!("{by:?}: the connection stayed open")).unwrap();
+        let (started, took) = *closed.get().unwrap();
+        assert!(took < millis(500), "{by:?}: closing took {took:?}");
+        assert!(hung_up.saturating_duration_since(started) < Duration::from_secs(1), "{by:?}");
+
+        // the task held the repository, so it has ended once nothing does
+        drop((subscription, provider));
+        eventually(&format!("the task to end, closed by {by:?}"), || repository.strong_count() == 0).await;
+    }
+}
+
+#[tokio::test]
+async fn closing_while_connecting_or_waiting_to_retry_leaves_no_connection() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for retrying in [false, true] {
+        // answers 503, or not until the client has closed, and counts its connections and those still open
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (asked, open): (Arc<AtomicUsize>, Arc<AtomicUsize>) = Default::default();
+        let (counted, held) = (asked.clone(), open.clone());
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (counted, held) = (counted.clone(), held.clone());
+                tokio::spawn(async move {
+                    held.fetch_add(1, Ordering::SeqCst);
+                    let mut buffer = [0; 4096];
+                    if socket.read(&mut buffer).await.unwrap() > 0 {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        let answer: &[u8] = if retrying {
+                            b"HTTP/1.1 503 Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                        } else {
+                            tokio::time::sleep(millis(300)).await;
+                            b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n"
+                        };
+                        let _ = socket.write_all(answer).await;
+                        if !retrying {
+                            while socket.read(&mut buffer).await.is_ok_and(|read| read > 0) {}
+                        }
+                    }
+                    held.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+
+        let policy = ReconnectPolicy { status_delay: millis(300), ..quick() };
+        let builder = builder().host(&url).api_key(CLIENT_KEY).mode(ConnectMode::Streaming);
+        let provider = builder.reconnect_policy(policy).build().unwrap();
+        provider.transport().unwrap().start().await;
+        eventually("the request", || asked.load(Ordering::SeqCst) == 1).await;
+        tokio::time::sleep(millis(100)).await; // waiting for the headers, or to retry
+        provider.close();
+        tokio::time::sleep(millis(700)).await;
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "retrying: {retrying}");
+        assert_eq!(open.load(Ordering::SeqCst), 0, "retrying: {retrying}");
+        server.abort();
+    }
 }
 
 #[tokio::test]

@@ -167,7 +167,7 @@ impl FeatureUpdater {
         let response = match request.send().await {
             Ok(response) => response,
             Err(error) => {
-                return UpdateResult { outcome: UpdateOutcome::Failed(describe(&error)), status: None }
+                return UpdateResult { outcome: UpdateOutcome::Failed(describe(error)), status: None }
             }
         };
         let status = response.status().as_u16();
@@ -182,7 +182,7 @@ impl FeatureUpdater {
                 let after = response.headers().get(RETRY_AFTER).and_then(|after| after.to_str().ok());
                 UpdateOutcome::Unavailable { retry_after: after.and_then(parse_retry_after) }
             }
-            _ => UpdateOutcome::Failed(format!("FeatureHub answered {}", response.status())),
+            _ => UpdateOutcome::Failed(format!("FeatureHub answered {status}")),
         };
         UpdateResult { outcome, status: Some(status) }
     }

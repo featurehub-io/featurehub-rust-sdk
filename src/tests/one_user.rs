@@ -1,0 +1,225 @@
+//! A source that is sent the context is for one user (featurehub-protocol.yaml
+//! `providers.context_change.single_context.one_user`). These are the only tests that try another.
+
+use open_feature::provider::FeatureProvider;
+use open_feature::{EvaluationContext, EvaluationErrorCode, EvaluationResult};
+use serde_json::json;
+
+use super::server::*;
+use crate::*;
+
+fn user(name: &str) -> EvaluationContext {
+    EvaluationContext::default().with_targeting_key(name)
+}
+
+fn nobody() -> EvaluationContext {
+    EvaluationContext::default()
+}
+
+/// "dish" for whoever asks, by polling or streaming.
+fn evaluated(asked: &Asked) -> Answer {
+    let features = json!([string("dish", 1, asked.header("x-featurehub").unwrap_or("no context"))]);
+    if asked.path == "/features" {
+        Answer::features(features)
+    } else {
+        Answer::events(vec![(millis(0), event("features", None, &features))], true)
+    }
+}
+
+async fn read(provider: &FeatureHubProvider, context: &EvaluationContext) -> EvaluationResult<String> {
+    provider.resolve_string_value("dish", context).await.map(|details| details.value)
+}
+
+fn assert_refused<T: std::fmt::Debug>(result: EvaluationResult<T>, what: &str) {
+    let error = result.expect_err(what);
+    assert_eq!(error.code, EvaluationErrorCode::InvalidContext, "{what}");
+    let message = error.message.unwrap();
+    assert!(message.contains("create a new"), "{what}: {message}");
+    assert!(!message.contains("lingling") && !message.contains("kornnaphat"), "{what}: {message}");
+}
+
+#[tokio::test]
+async fn another_user_is_refused_and_changes_nothing() {
+    let (ling, orm) = (user("lingling"), user("kornnaphat"));
+    for (first, others) in
+        [(&ling, [&orm, &nobody()]), (&nobody().with_custom_field("country", "thailand"), [&ling, &orm])]
+    {
+        for mode in [ConnectMode::Streaming, ConnectMode::ActivePolling, ConnectMode::PassivePolling] {
+            for initialised_first in [true, false] {
+                let server = Server::start(evaluated).await;
+                // passive polling would ask again for every read, if one that is refused could make it
+                let interval = millis(if mode == ConnectMode::PassivePolling { 1 } else { 60_000 });
+                let provider = edge(&server, SERVER_KEY).mode(mode).poll_interval(interval).build().unwrap();
+                let context = if initialised_first { first.clone() } else { nobody() };
+                provider.clone().initialize(&context).await;
+                let what = format!("{mode:?}, {first:?}, initialised first: {initialised_first}");
+                let value = read(&provider, first).await.expect(&what);
+
+                tokio::time::sleep(millis(20)).await;
+                let count = server.count();
+                let context = provider.repository().context_header();
+                for other in others {
+                    assert_refused(read(&provider, other).await, &what);
+                    assert_refused(provider.set_context(other).await, &what);
+                }
+                tokio::time::sleep(millis(20)).await;
+                assert_eq!(server.count(), count, "{what}: no request");
+                assert_eq!(provider.repository().context_header(), context, "{what}");
+                assert_eq!(provider.repository().readiness(), Readiness::Ready, "{what}");
+                assert_eq!(read(&provider, first).await.unwrap(), value, "{what}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_users_own_attributes_may_change() {
+    let server = Server::start(evaluated).await;
+    let provider = edge(&server, SERVER_KEY).poll_interval(millis(0)).build().unwrap();
+    provider.clone().initialize(&user("lingling")).await;
+    for plan in ["free", "paid"] {
+        let context = user("lingling").with_custom_field("plan", plan);
+        assert_eq!(read(&provider, &context).await.unwrap(), format!("plan={plan},userkey=lingling"));
+    }
+    // however the user's key is given
+    let spelt = nobody().with_custom_field("userKey", "lingling").with_custom_field("plan", "paid");
+    assert_eq!(read(&provider, &spelt).await.unwrap(), "plan=paid,userkey=lingling");
+    assert_refused(read(&provider, &nobody().with_custom_field("userKey", "kornnaphat")).await, "another");
+    assert_eq!(server.count(), 3);
+}
+
+/// Until it is known who the user is, the first to ask says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn of_two_users_at_once_only_one_is_served() {
+    for _ in 0..50 {
+        let server = Server::start(evaluated).await;
+        let provider = edge(&server, SERVER_KEY).poll_interval(millis(0)).build().unwrap();
+        provider.clone().initialize(&nobody()).await;
+        let asks = ["lingling", "kornnaphat"].map(|name| {
+            let provider = provider.clone();
+            tokio::spawn(async move { (name, read(&provider, &user(name)).await) })
+        });
+        let mut served = 0;
+        for ask in asks {
+            match ask.await.unwrap() {
+                (name, Ok(value)) => {
+                    assert_eq!(value, format!("userkey={name}"));
+                    served += 1;
+                }
+                (_, refused) => assert_refused(refused, "the second"),
+            }
+        }
+        assert_eq!((served, server.count()), (1, 2));
+    }
+}
+
+#[tokio::test]
+async fn connecting_for_another_user_keeps_the_first() {
+    let server = Server::start(evaluated).await;
+    let provider = edge(&server, SERVER_KEY).poll_interval(millis(0)).build().unwrap();
+    provider.set_context(&user("lingling")).await.unwrap();
+    provider.clone().initialize(&user("kornnaphat")).await;
+    assert_eq!(read(&provider, &user("lingling")).await.unwrap(), "userkey=lingling");
+    assert_refused(read(&provider, &user("kornnaphat")).await, "the one it was initialised with");
+    assert!(server.asked().iter().all(|asked| asked.header("x-featurehub") == Some("userkey=lingling")));
+}
+
+#[tokio::test]
+async fn your_own_server_and_custom_transports_have_one_user_only_if_sent_the_context() {
+    let strategies = json!([{"id": "lingling", "value": "for lingling", "attributes": [
+        {"conditional": "EQUALS", "fieldName": "userkey", "type": "STRING", "values": ["lingling"]}]}]);
+    for send_context in [true, false] {
+        let strategies = strategies.clone();
+        let server = Server::start(move |_| {
+            let mut dish = string("dish", 1, "for all");
+            if !send_context {
+                dish["strategies"] = strategies.clone();
+            }
+            Answer::text(json!({"features": [dish]}).to_string())
+        })
+        .await;
+        let builder = builder().features_url(&server.url).send_context(send_context);
+        let provider = builder.poll_interval(millis(0)).build().unwrap();
+        provider.clone().initialize(&user("lingling")).await;
+        let other = read(&provider, &user("kornnaphat")).await;
+        if send_context {
+            assert_refused(other, "sent the context");
+        } else {
+            assert_eq!(other.unwrap(), "for all");
+            assert_eq!(read(&provider, &user("lingling")).await.unwrap(), "for lingling");
+            assert_eq!(read(&provider, &nobody()).await.unwrap(), "for all");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_client_evaluated_key_is_for_any_number_of_users() {
+    let server = Server::start(evaluated).await;
+    let provider = edge(&server, CLIENT_KEY).poll_interval(millis(0)).build().unwrap();
+    provider.clone().initialize(&user("lingling")).await;
+    for context in [user("lingling"), user("kornnaphat"), nobody()] {
+        assert_eq!(read(&provider, &context).await.unwrap(), "no context");
+        provider.set_context(&context).await.unwrap();
+    }
+    assert_eq!(server.count(), 1);
+}
+
+#[tokio::test]
+async fn keys_are_compared_exactly_and_an_empty_one_is_none() {
+    let server = Server::start(evaluated).await;
+    let provider_for = async |first: EvaluationContext| {
+        let provider = edge(&server, SERVER_KEY).poll_interval(millis(0)).build().unwrap();
+        provider.clone().initialize(&nobody()).await;
+        read(&provider, &first).await.unwrap();
+        provider
+    };
+    let provider = provider_for(user("lingling")).await;
+    for other in ["LingLing", "lingling ", ""] {
+        assert_refused(read(&provider, &user(other)).await, other);
+    }
+    for (first, same) in [(nobody(), user("")), (user(""), nobody())] {
+        let provider = provider_for(first).await;
+        read(&provider, &same).await.unwrap();
+        assert_refused(read(&provider, &user("lingling")).await, "signing in");
+    }
+}
+
+/// Used directly, a context with no attributes at all is an anonymous user's (`one_user_enforced.no_attributes`).
+#[tokio::test]
+async fn a_context_with_no_attributes_makes_the_user_anonymous() {
+    let server = Server::start(evaluated).await;
+    let provider = edge(&server, SERVER_KEY).poll_interval(millis(0)).build().unwrap();
+    provider.set_context(&nobody()).await.unwrap();
+    assert_refused(provider.set_context(&user("lingling")).await, "signing in");
+    provider.clone().initialize(&user("lingling")).await;
+    assert_refused(read(&provider, &user("lingling")).await, "signing in, initialised with a key");
+    assert_eq!(read(&provider, &nobody()).await.unwrap(), "no context");
+    assert_eq!(server.count(), 1);
+}
+
+#[tokio::test]
+async fn a_resolution_that_is_not_ready_says_who_the_user_is() {
+    // before there are any features, and while a new context's are awaited
+    for features_at_first in [false, true] {
+        let server = Server::start(move |asked| match asked.number {
+            1 if features_at_first => evaluated(asked),
+            _ => evaluated(asked).after(millis(400)),
+        })
+        .await;
+        let builder = edge(&server, SERVER_KEY).poll_interval(millis(0)).wait_for_ready(millis(100));
+        let provider = builder.build().unwrap();
+        provider.clone().initialize(&nobody()).await;
+        let late = read(&provider, &user("lingling")).await.unwrap_err();
+        assert_eq!(late.code, EvaluationErrorCode::ProviderNotReady);
+        assert_refused(read(&provider, &user("kornnaphat")).await, "another");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while read(&provider, &user("lingling")).await.is_err() {
+            assert!(std::time::Instant::now() < deadline, "never served: {features_at_first}");
+            tokio::time::sleep(millis(5)).await;
+        }
+        assert!(server
+            .asked()
+            .iter()
+            .all(|asked| { asked.header("x-featurehub").is_none_or(|header| header == "userkey=lingling") }));
+    }
+}

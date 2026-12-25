@@ -98,8 +98,8 @@ impl Default for Limits {
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct TransportTarget {
-    /// The repository to fill. Its [`context_attributes`](FeatureRepository::context_attributes) are the context to
-    /// send, if [`sends_context`](Self::sends_context).
+    /// The repository to fill. If the source [is sent the context](Self::sends_context), fill it through a
+    /// [`receiver`](FeatureRepository::receiver).
     pub repository: Arc<FeatureRepository>,
     /// The FeatureHub Edge URL, if configured.
     pub host: Option<String>,
@@ -132,6 +132,11 @@ pub struct TransportTarget {
 ///
 /// Give a full set with [`FeatureRepository::set_features`], and call [`FeatureRepository::connection_failed`] if the
 /// source has rejected you for good. A lost connection that you are going to restore needs no call.
+///
+/// If the source is sent the context, take a [`receiver`](FeatureRepository::receiver) for each request or connection
+/// instead: it has the context to send, and the same methods. What arrives for the context there was before a change no
+/// longer applies, and only a receiver can tell. Anything given to the repository itself is taken to be the current
+/// context's.
 #[async_trait]
 pub trait Transport: Send + Sync + 'static {
     /// Begins fetching. It may return before any features have arrived.

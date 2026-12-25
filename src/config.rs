@@ -74,6 +74,8 @@ pub struct FeatureHubProviderBuilder {
 pub(crate) struct Config {
     pub(crate) repository: Arc<FeatureRepository>,
     pub(crate) transport: Option<Arc<dyn Transport>>,
+    /// The same transport, if it is the SDK's own polling.
+    pub(crate) polling: Option<Arc<PollingTransport>>,
     pub(crate) host: Option<String>,
     pub(crate) api_key: Option<String>,
     pub(crate) features_url: Option<String>,
@@ -123,8 +125,10 @@ impl FeatureHubProviderBuilder {
     /// The API key. Otherwise `FEATUREHUB_CLIENT_API_KEY`, or else `FEATUREHUB_SERVER_API_KEY`.
     ///
     /// Strategies are evaluated in this process for a client-evaluated key (one containing `*`), which is what a
-    /// server that acts for many users needs. FeatureHub evaluates them for a server-evaluated key, for one context
-    /// at a time.
+    /// server that acts for many users needs, with a context for each call.
+    ///
+    /// FeatureHub evaluates them for a server-evaluated key, which is for one user, one provider and one context,
+    /// never more. Another user's context is refused with `InvalidContext`: close the provider and create a new one.
     pub fn api_key(mut self, api_key: impl Into<String>) -> Self {
         self.api_key = Some(api_key.into());
         self
@@ -140,6 +144,9 @@ impl FeatureHubProviderBuilder {
     /// Whether your own server (or a custom transport) is sent the context, and evaluates the features for it. By
     /// default it is not: strategies are evaluated here, so the server has to send them. Not used with an API key,
     /// which decides this itself.
+    ///
+    /// A provider that sends the context is for one user and one context, never more, as with a server-evaluated key.
+    /// Another user's context is refused.
     pub fn send_context(mut self, send_context: bool) -> Self {
         self.send_context = send_context;
         self
@@ -160,8 +167,8 @@ impl FeatureHubProviderBuilder {
         self
     }
 
-    /// The longest to wait for features: to initialise, and for those of a new context with a server-evaluated key.
-    /// 10 seconds by default.
+    /// The longest to wait for features: to initialise, and, with a server-evaluated key, when its one user's
+    /// attributes change. 10 seconds by default.
     pub fn wait_for_ready(mut self, wait: Duration) -> Self {
         self.wait_for_ready = wait;
         self
@@ -203,6 +210,10 @@ impl FeatureHubProviderBuilder {
     }
 
     /// The HTTP client to use: one with a proxy, say. The SDK's own does not follow redirects.
+    ///
+    /// Do not give it `x-featurehub`, `If-None-Match` or `Last-Event-ID` as default headers. They would be sent
+    /// whenever the SDK has no value of its own for them, which it cannot prevent, and could hold back updates or get
+    /// another context's values.
     pub fn http_client(mut self, client: reqwest::Client) -> Self {
         self.http_client = Some(client);
         self
@@ -442,13 +453,14 @@ impl FeatureHubProviderBuilder {
             sends_context,
             limits: self.limits,
         };
-        let transport = match self.transport.take() {
-            Some(factory) => Some(factory(target.clone())),
+        let (transport, polling) = match self.transport.take() {
+            Some(factory) => (Some(factory(target.clone())), None),
             None => built_in_transport(&target),
         };
         Ok(Config {
             repository: target.repository.clone(),
             transport,
+            polling,
             host: target.host.clone(),
             api_key: target.api_key.clone(),
             features_url: target.features_url.clone(),
@@ -463,15 +475,22 @@ impl FeatureHubProviderBuilder {
     }
 }
 
-fn built_in_transport(target: &TransportTarget) -> Option<Arc<dyn Transport>> {
-    if let Some(url) = &target.features_url {
-        return Some(Arc::new(PollingTransport::new(target, SnapshotFetch::new(target, url))));
-    }
-    let (host, api_key) = (target.host.as_ref()?, target.api_key.as_ref()?);
-    Some(match target.mode {
-        ConnectMode::Streaming => Arc::new(StreamingTransport::new(target, host, api_key)),
-        _ => Arc::new(PollingTransport::new(target, EdgeFetch::new(target, host, api_key))),
-    })
+/// The SDK's own transport, and the same one again if it polls.
+fn built_in_transport(
+    target: &TransportTarget,
+) -> (Option<Arc<dyn Transport>>, Option<Arc<PollingTransport>>) {
+    let polling = match (&target.features_url, &target.host, &target.api_key) {
+        (Some(url), ..) => PollingTransport::new(target, SnapshotFetch::new(target, url)),
+        (None, Some(host), Some(api_key)) if target.mode == ConnectMode::Streaming => {
+            return (Some(Arc::new(StreamingTransport::new(target, host, api_key))), None);
+        }
+        (None, Some(host), Some(api_key)) => {
+            PollingTransport::new(target, EdgeFetch::new(target, host, api_key))
+        }
+        _ => return (None, None),
+    };
+    let polling = Arc::new(polling);
+    (Some(polling.clone()), Some(polling))
 }
 
 /// Redirects are not followed: they are not a valid answer from Edge, and would take the headers elsewhere.
@@ -480,13 +499,13 @@ pub(crate) fn new_http_client() -> Result<reqwest::Client, ConfigError> {
     client.map_err(|cause| ConfigError(format!("could not make an HTTP client: {cause}")))
 }
 
-/// Checks that a setting is a URL that can be requested.
+/// Checks that a setting is a URL that can be requested. The error does not have it, as it can hold a password or token.
 pub(crate) fn check_url(setting: &str, url: &str) -> Result<(), ConfigError> {
     let parsed = reqwest::Url::parse(url);
     if parsed.is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host()) {
         Ok(())
     } else {
-        error(format!("the {setting} is \"{url}\", which is not an http or https URL"))
+        error(format!("the {setting} is not an http or https URL"))
     }
 }
 

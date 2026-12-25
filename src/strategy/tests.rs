@@ -89,7 +89,7 @@ fn specification() -> Value {
 fn specification_vectors() {
     let specification = specification();
     let mut failures = Vec::new();
-    for (section, count) in [("matchers", 39), ("utc", 6), ("lists", 18)] {
+    for (section, count) in [("matchers", 44), ("utc", 6), ("lists", 18), ("unicode", 5)] {
         let cases = specification[section].as_array().unwrap();
         assert_eq!(cases.len(), count, "{section}");
         failures.extend(cases.iter().filter(|case| {
@@ -105,7 +105,7 @@ fn specification_vectors() {
 fn regex_vectors() {
     let specification = specification();
     let cases = specification["regex"].as_array().unwrap();
-    assert_eq!(cases.len(), 26);
+    assert_eq!(cases.len(), 36);
     let failures: Vec<_> = cases
         .iter()
         .filter(|case| {
@@ -116,7 +116,7 @@ fn regex_vectors() {
 }
 
 #[test]
-fn regexes_see_utf_16_units() {
+fn regexes_are_javascripts() {
     // each result is JavaScript's
     for (pattern, supplied, expected) in [
         ("^.$", "🍍", false),
@@ -130,6 +130,16 @@ fn regexes_see_utf_16_units() {
         ("^หลิง+", "หลิงงง", true),
         ("^鄺玲{2}$", "鄺玲玲", true),
         ("(?<ling>玲)\\k<ling>", "鄺玲玲", true),
+        (r"^(?<a>x)\k<a>$", "xx", true),
+        (r"^\x$", "x", true),
+        (r"^\x4$", "x4", true),
+        (r"^\x41$", "A", true),
+        (r"^\u$", "u", true),
+        (r"^\u12$", "u12", true),
+        (r"^\u{2}$", "uu", true),
+        (r"^\u0041$", "A", true),
+        (r"^[\u{2}]$", "2", true),
+        (r"^\\u{2}$", r"\uu", true),
     ] {
         assert_eq!(
             matches_one("STRING", "REGEX", &json!([pattern]), &json!(supplied)),
@@ -198,4 +208,33 @@ fn percentage_keys() {
     assert_eq!(key(json!({"country": "", "device": "mobile"}), &["country", "device"]), "<none>$mobile");
     assert_eq!(key(json!({"country": 0}), &["country"]), "<none>");
     assert_eq!(key(json!({"country": ["a", "b"]}), &["country"]), "a,b");
+}
+
+#[test]
+fn an_invalid_address_block_contains_nothing_and_rules_nothing_out() {
+    for (conditional, values, supplied, expected) in [
+        ("EQUALS", ["2001:db8::/32", "10.0.0.0/8"], "10.1.1.1", true),
+        ("INCLUDES", ["10.0.0.0/33", "10.0.0.0/8"], "10.1.1.1", true),
+        ("EQUALS", ["2001:db8::/32", "10.0.0.0/8"], "8.8.8.8", false),
+        ("NOT_EQUALS", ["2001:db8::/32", "10.0.0.0/8"], "8.8.8.8", false),
+        ("EXCLUDES", ["10.0.0.0/33", "10.0.0.0/8"], "8.8.8.8", false),
+        ("EXCLUDES", ["192.168.0.0/16", "10.0.0.0/8"], "8.8.8.8", true),
+    ] {
+        for values in [values, [values[1], values[0]]] {
+            let matched = matches_one("IP_ADDRESS", conditional, &json!(values), &json!(supplied));
+            assert_eq!(matched, expected, "{conditional} {values:?} {supplied}");
+        }
+    }
+}
+
+#[test]
+fn an_invalid_pattern_does_not_stop_the_others_matching() {
+    for (values, supplied, expected) in
+        [(["a++", "^orm$"], "orm", true), (["(", "^orm$"], "orm", true), (["[z-a]", "^orm$"], "ling", false)]
+    {
+        for values in [values, [values[1], values[0]]] {
+            let matched = matches_one("STRING", "REGEX", &json!(values), &json!(supplied));
+            assert_eq!(matched, expected, "{values:?} {supplied}");
+        }
+    }
 }

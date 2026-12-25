@@ -1,13 +1,13 @@
 //! The features held, and what happens as they arrive (featurehub-protocol.yaml `repository`).
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use serde_json::Value;
 use tokio::sync::watch;
 
-use crate::model::FeatureState;
+use crate::model::{why_invalid, FeatureState};
 
 /// Whether the features held can be used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,8 +45,8 @@ pub enum RepositoryEvent {
     FeaturesChanged {
         /// The keys of every feature that changed.
         changed: Vec<String>,
-        /// Those that were added or removed, or whose version changed: not only evaluated for another context.
-        reversioned: Vec<String>,
+        /// Those of them that changed in FeatureHub, rather than only being evaluated for another context.
+        updated: Vec<String>,
     },
     /// A full set arrived, whether or not it changed anything.
     FeaturesReceived(Vec<Arc<FeatureState>>, Source),
@@ -86,12 +86,17 @@ pub(crate) struct Status {
     pub(crate) has_features: bool,
     /// The features of a new context have not arrived.
     pub(crate) awaiting_context: bool,
-    /// The source has sent a full set for the context: until it has, there may be a store's.
+    /// The source has sent a full set for the context. Until it has, those held are a store's.
     pub(crate) fetched: bool,
     pub(crate) epoch: u64,
 }
 
 impl Status {
+    /// The features held are the last context's: the new one's full set, which replaces them, has not arrived.
+    fn holds_the_last_contexts(&self) -> bool {
+        self.has_features && self.awaiting_context
+    }
+
     /// Nothing will bring the features up to date again.
     pub(crate) fn stopped(&self) -> bool {
         self.connection_failed || self.environment_stale
@@ -104,6 +109,10 @@ struct State {
     context: Arc<SourceContext>,
     /// The header of the context the features held belong to.
     held_for: String,
+    /// The application has asked for a context's features.
+    context_chosen: bool,
+    /// The source has sent a full set, for whatever context.
+    source_answered: bool,
     listeners: Vec<(u64, Listener)>,
     next_listener: u64,
     /// Events not delivered yet, each with the listeners there were when it happened.
@@ -149,6 +158,8 @@ impl FeatureRepository {
                 status,
                 context: Arc::default(),
                 held_for: String::new(),
+                context_chosen: false,
+                source_answered: false,
                 listeners: Vec::new(),
                 next_listener: 0,
                 queue: VecDeque::new(),
@@ -219,17 +230,13 @@ impl FeatureRepository {
 
     /// The features, if they are those of the context with this header. While a change of context is waiting for
     /// its features, no context is served; once the source has stopped, only the one the features belong to is.
-    ///
-    /// With `fetched`, a store's features do not do: only the source's, if it can still send them.
-    pub(crate) fn view_for(&self, header: &str, fetched: bool) -> Option<Features> {
+    pub(crate) fn view_for(&self, header: &str) -> Option<Features> {
         let state = self.lock();
         let serves = state.status.has_features
             && if state.status.stopped() {
                 state.held_for == header
             } else {
-                state.context.header == header
-                    && !state.status.awaiting_context
-                    && (state.status.fetched || !fetched)
+                state.context.header == header && !state.status.awaiting_context
             };
         serves.then(|| state.features.clone())
     }
@@ -287,6 +294,13 @@ impl FeatureRepository {
 
     // --- filling ---
 
+    /// What a [`Transport`](crate::Transport) that sends the context fills the repository through: one for each
+    /// request or connection, taken before it is made. It has the context to send, and ignores what arrives for it once
+    /// the context has changed.
+    pub fn receiver(self: &Arc<Self>) -> ContextReceiver {
+        ContextReceiver { repository: self.clone(), context: self.context(), source: Source::FeatureHub }
+    }
+
     /// A full set of features, which replaces those held.
     pub fn set_features(&self, features: Vec<FeatureState>, source: Source) {
         self.set_features_at(None, features, source);
@@ -311,8 +325,10 @@ impl FeatureRepository {
             },
             "feature" => match data().filter(Value::is_object) {
                 Some(feature) => match serde_json::from_value(feature) {
-                    Ok(feature) => self.set_feature_at(epoch, feature, Source::FeatureHub),
-                    Err(error) => log::warn!("skipped an invalid feature: {error}"),
+                    Ok(feature) => {
+                        self.set_feature_at(epoch, feature, Source::FeatureHub);
+                    }
+                    Err(error) => log::warn!("skipped an invalid feature: {}", why_invalid(&error)),
                 },
                 None => return unreadable(name),
             },
@@ -329,12 +345,15 @@ impl FeatureRepository {
             },
             // any edge.stale key, whatever its value
             "config" if data().is_some_and(|data| data.get("edge.stale").is_some()) => {
-                self.mark_environment_stale();
-                return Applied::Stop;
+                if self.mark_environment_stale_at(epoch) {
+                    return Applied::Stop;
+                }
             }
             "failure" => {
+                if !self.connection_failed_at(epoch) {
+                    return Applied::Other; // an earlier context's
+                }
                 log::error!("FeatureHub refused the connection");
-                self.connection_failed();
                 return Applied::Stop;
             }
             _ => {} // an ack, a bye or anything else, whatever its data: a heartbeat's is not an object
@@ -349,45 +368,41 @@ impl FeatureRepository {
         features: Vec<FeatureState>,
         source: Source,
     ) -> bool {
-        let mut state = self.lock();
+        self.apply_set(self.lock(), epoch, features, source)
+    }
+
+    /// A full set that only does until the source has sent one of its own: ignored, and `false`, if it has.
+    pub(crate) fn set_features_before_the_source(&self, features: Vec<FeatureState>, source: Source) -> bool {
+        let state = self.lock();
+        !state.source_answered && self.apply_set(state, None, features, source)
+    }
+
+    fn apply_set<'a>(
+        &'a self,
+        mut state: MutexGuard<'a, State>,
+        epoch: Option<u64>,
+        features: Vec<FeatureState>,
+        source: Source,
+    ) -> bool {
         if epoch.is_some_and(|epoch| epoch != state.context.epoch) {
             return false;
         }
         let features: Vec<Arc<FeatureState>> = features.into_iter().map(Arc::new).collect();
         let held = state.features.clone();
         let from_source = source == Source::FeatureHub;
-        let mut set: HashMap<String, Arc<FeatureState>> = HashMap::with_capacity(features.len());
-        for feature in &features {
-            // a key can be there twice: the source's newest is used, but a store adds the one made again at its end
-            let newest =
-                set.get(&feature.key).is_none_or(|other| !from_source || feature.version >= other.version);
-            if newest {
-                set.insert(feature.key.clone(), feature.clone());
-            }
-        }
-        for (key, feature) in &mut set {
-            let Some(current) = held.get(key) else { continue };
-            // in the source's own full set, a different id is a feature that was made again
-            let made_again =
-                from_source && current.id != feature.id && !current.id.is_empty() && !feature.id.is_empty();
-            if !made_again && !replaces(feature, current) {
-                *feature = current.clone();
-            }
-        }
+        // what is held until a new context's features arrive is the last one's: none of it may stay, whatever its version
+        let replaced = if state.status.awaiting_context { Features::default() } else { held.clone() };
+        let set = merge(&replaced, &features, from_source, state.status.fetched);
 
         let mut events = vec![RepositoryEvent::FeaturesReceived(features, source)];
         if state.status.has_features {
-            events.extend(changes(&held, &set));
+            events.extend(changes(&held, &set, state.status.awaiting_context));
         }
         state.features = Arc::new(set);
-        // a store's features are not known to be a new context's: only the source's end the change
-        let for_context = from_source || !state.status.awaiting_context || !state.status.has_features;
         state.status.has_features = true;
         state.status.fetched |= from_source;
-        if !for_context {
-            self.publish(state, events);
-            return true;
-        }
+        state.source_answered |= from_source;
+        // a store's features are the current context's too, so they end a change of context as the source's do
         state.held_for = state.context.header.clone();
         state.status.awaiting_context = false;
         let readiness = if state.status.stopped() { Readiness::Stale } else { Readiness::Ready };
@@ -404,21 +419,33 @@ impl FeatureRepository {
         self.set_feature_at(None, feature, source);
     }
 
-    pub(crate) fn set_feature_at(&self, epoch: Option<u64>, feature: FeatureState, source: Source) {
+    pub(crate) fn set_feature_at(&self, epoch: Option<u64>, feature: FeatureState, source: Source) -> bool {
         let mut state = self.lock();
         if epoch.is_some_and(|epoch| epoch != state.context.epoch) {
-            return;
+            return false;
         }
         let feature = Arc::new(feature);
+        let (from_source, fetched) = (source == Source::FeatureHub, state.status.fetched);
         let mut events = vec![RepositoryEvent::FeatureReceived(feature.clone(), source)];
-        if state.features.get(&feature.key).is_none_or(|held| replaces(&feature, held)) {
-            let before = state.features.clone();
+        let before = state.features.clone();
+        let renamed = held_under_another_key(&before, &feature);
+        // the full set on its way has it too
+        let accepted =
+            !state.status.holds_the_last_contexts()
+                && before.get(&feature.key).into_iter().chain(renamed).all(|held| {
+                    replaces(&feature, held) && !out_of_date(&feature, held, from_source, fetched)
+                });
+        if accepted {
             let mut set = (*before).clone();
+            if let Some(renamed) = renamed {
+                set.remove(&renamed.key);
+            }
             set.insert(feature.key.clone(), feature);
-            events.extend(changes(&before, &set));
+            events.extend(changes(&before, &set, state.status.awaiting_context));
             state.features = Arc::new(set);
         }
         self.publish(state, events);
+        true
     }
 
     /// Removes a feature, by its id, its key, or both. A feature made again with the same key has another id, and is
@@ -433,10 +460,10 @@ impl FeatureRepository {
         id: Option<&str>,
         key: Option<&str>,
         source: Source,
-    ) {
+    ) -> bool {
         let mut state = self.lock();
         if epoch.is_some_and(|epoch| epoch != state.context.epoch) {
-            return;
+            return false;
         }
         let mut events = vec![RepositoryEvent::FeatureDeleted {
             id: id.map(Into::into),
@@ -444,37 +471,58 @@ impl FeatureRepository {
             source,
         }];
         let before = state.features.clone();
-        let deleted = before.values().find(|feature| match id {
-            Some(id) => feature.id == id,
-            None => key == Some(feature.key.as_str()),
+        // by its id, whatever its key is now: another feature may have been made with the key since, so the key only
+        // does if one of them has no id
+        let id = id.filter(|id| !id.is_empty());
+        let deleted = before.values().find(|feature| id == Some(feature.id.as_str())).or_else(|| {
+            before.get(key.unwrap_or_default()).filter(|feature| id.is_none() || feature.id.is_empty())
         });
-        if let Some(deleted) = deleted {
+        if let Some(deleted) = deleted.filter(|_| !state.status.holds_the_last_contexts()) {
             let mut set = (*before).clone();
             set.remove(&deleted.key);
-            events.extend(changes(&before, &set));
+            events.extend(changes(&before, &set, state.status.awaiting_context));
             state.features = Arc::new(set);
         }
         self.publish(state, events);
+        true
     }
 
     /// The connection has permanently failed, and will bring nothing more.
     pub fn connection_failed(&self) {
+        self.connection_failed_at(None);
+    }
+
+    /// Ignored, and `false`, if the epoch's context is no longer the context: the next one's request finds out for
+    /// itself.
+    pub(crate) fn connection_failed_at(&self, epoch: Option<u64>) -> bool {
         let mut state = self.lock();
+        if epoch.is_some_and(|epoch| epoch != state.context.epoch) {
+            return false;
+        }
         if state.status.connection_failed {
-            return;
+            return true;
         }
         state.status.connection_failed = true;
         let readiness = if state.status.has_features { Readiness::Stale } else { Readiness::Failed };
         let mut events: Vec<_> = set_readiness(&mut state.status, readiness).into_iter().collect();
         events.push(RepositoryEvent::ConnectionFailed);
         self.publish(state, events);
+        true
     }
 
     /// FeatureHub will never update the environment again. The features held stay in use.
     pub fn mark_environment_stale(&self) {
+        self.mark_environment_stale_at(None);
+    }
+
+    /// Ignored, and `false`, if the epoch's context is no longer the context.
+    pub(crate) fn mark_environment_stale_at(&self, epoch: Option<u64>) -> bool {
         let mut state = self.lock();
+        if epoch.is_some_and(|epoch| epoch != state.context.epoch) {
+            return false;
+        }
         if state.status.environment_stale {
-            return;
+            return true;
         }
         log::warn!("the FeatureHub environment is stale: its features will not be updated again");
         state.status.environment_stale = true;
@@ -484,19 +532,27 @@ impl FeatureRepository {
         }
         events.push(RepositoryEvent::EnvironmentStale);
         self.publish(state, events);
+        true
     }
 
-    /// The first context, which any features already held are taken to be for.
+    /// The first context, set before any store is attached, unless the application has already asked for one: its
+    /// features may be on their way, and something waiting for them.
     pub(crate) fn start_context(&self, header: &str, attributes: BTreeMap<String, Vec<String>>) {
         let mut state = self.lock();
-        let epoch = state.context.epoch;
+        if state.context_chosen || state.status.fetched || state.context.header == header {
+            return;
+        }
+        let epoch = state.context.epoch + 1;
         state.context = Arc::new(SourceContext { header: header.to_owned(), attributes, epoch });
         state.held_for = header.to_owned();
+        state.status.epoch = epoch;
+        self.publish(state, Vec::new());
     }
 
     /// Makes a context the one the source evaluates for. `false` if it already is.
     pub(crate) fn change_context(&self, header: &str, attributes: BTreeMap<String, Vec<String>>) -> bool {
         let mut state = self.lock();
+        state.context_chosen = true;
         if state.context.header == header {
             return false;
         }
@@ -511,6 +567,74 @@ impl FeatureRepository {
         }
         self.publish(state, events);
         true
+    }
+}
+
+/// Fills a [`FeatureRepository`] for one context: the one there was when [`FeatureRepository::receiver`] gave it.
+///
+/// An earlier request's features are from before the change, so once the context has changed everything given to it is
+/// ignored. Each method gives `false` if so: the request can be abandoned.
+#[derive(Clone)]
+pub struct ContextReceiver {
+    repository: Arc<FeatureRepository>,
+    context: Arc<SourceContext>,
+    source: Source,
+}
+
+impl ContextReceiver {
+    /// Says where the features come from, for a [`FeatureStore`](crate::FeatureStore) that keeps each context's apart:
+    /// it is [`Source::FeatureHub`] otherwise, as for a transport.
+    #[must_use]
+    pub fn with_source(mut self, source: Source) -> Self {
+        self.source = source;
+        self
+    }
+
+    /// The attributes to send, each a list of strings. Empty if strategies are evaluated here instead.
+    pub fn context_attributes(&self) -> &BTreeMap<String, Vec<String>> {
+        &self.context.attributes
+    }
+
+    /// The same context as FeatureHub's `x-featurehub` header, if it has any attributes.
+    pub fn context_header(&self) -> Option<&str> {
+        Some(self.context.header.as_str()).filter(|header| !header.is_empty())
+    }
+
+    /// Whether its context is still the one to fetch features for.
+    pub fn is_current(&self) -> bool {
+        self.repository.status().epoch == self.context.epoch
+    }
+
+    /// A full set of features, which replaces those held.
+    pub fn set_features(&self, features: Vec<FeatureState>) -> bool {
+        self.repository.set_features_at(Some(self.context.epoch), features, self.source.clone())
+    }
+
+    /// One feature, added or updated.
+    pub fn set_feature(&self, feature: FeatureState) -> bool {
+        self.repository.set_feature_at(Some(self.context.epoch), feature, self.source.clone())
+    }
+
+    /// Removes a feature, by its id, its key, or both.
+    pub fn delete_feature(&self, id: Option<&str>, key: Option<&str>) -> bool {
+        self.repository.delete_feature_at(Some(self.context.epoch), id, key, self.source.clone())
+    }
+
+    /// Applies an event of FeatureHub's own stream with its data, as [`FeatureRepository::apply_event`] does. `false`
+    /// means to stop: the context has changed, or nothing more will come.
+    pub fn apply_event(&self, name: &str, data: &str) -> bool {
+        self.repository.apply_event_at(Some(self.context.epoch), name, data) != Applied::Stop
+            && self.is_current()
+    }
+
+    /// The connection has permanently failed, and will bring nothing more.
+    pub fn connection_failed(&self) -> bool {
+        self.repository.connection_failed_at(Some(self.context.epoch))
+    }
+
+    /// FeatureHub will never update the environment again. The features held stay in use.
+    pub fn mark_environment_stale(&self) -> bool {
+        self.repository.mark_environment_stale_at(Some(self.context.epoch))
     }
 }
 
@@ -536,36 +660,145 @@ fn replaces(incoming: &FeatureState, held: &FeatureState) -> bool {
     incoming.version >= held.version && !incoming.same_as(held)
 }
 
+/// The feature held with the same id, if its key was another.
+fn held_under_another_key<'h>(
+    held: &'h HashMap<String, Arc<FeatureState>>,
+    feature: &FeatureState,
+) -> Option<&'h Arc<FeatureState>> {
+    if feature.id.is_empty() || held.get(&feature.key).is_some_and(|held| held.id == feature.id) {
+        return None;
+    }
+    held.values().find(|held| held.id == feature.id)
+}
+
+/// Whether a store's copy is from before the source renamed the feature held or changed its type, which FeatureHub does
+/// without a new version. The source's own features never are, nor is anything before the source has sent this context's:
+/// what is held then may be another context's.
+fn out_of_date(incoming: &FeatureState, held: &FeatureState, from_source: bool, fetched: bool) -> bool {
+    !from_source
+        && fetched
+        && !held.id.is_empty()
+        && incoming.id == held.id
+        && incoming.version == held.version
+        && (incoming.key != held.key || incoming.feature_type != held.feature_type)
+}
+
+/// A full set, with the features held in place of those the update rule rejects.
+fn merge(
+    held: &HashMap<String, Arc<FeatureState>>,
+    features: &[Arc<FeatureState>],
+    from_source: bool,
+    fetched: bool,
+) -> HashMap<String, Arc<FeatureState>> {
+    let by_id: HashMap<&str, &Arc<FeatureState>> =
+        held.values().filter(|held| !held.id.is_empty()).map(|held| (held.id.as_str(), held)).collect();
+    let renamed = |feature: &FeatureState| {
+        by_id.get(feature.id.as_str()).copied().filter(|held| held.key != feature.key)
+    };
+    let accepts = |feature: &FeatureState, held: &FeatureState| {
+        replaces(feature, held) && !out_of_date(feature, held, from_source, fetched)
+    };
+
+    // the features that a store has under their old keys: they stay as they are held
+    let renamed_since = |feature: &FeatureState| {
+        renamed(feature).filter(|held| out_of_date(feature, held, from_source, fetched))
+    };
+    let mut kept: Vec<_> = features.iter().filter_map(|feature| renamed_since(feature)).cloned().collect();
+    let kept_ids: HashMap<String, String> =
+        kept.iter().map(|feature| (feature.key.clone(), feature.id.clone())).collect();
+
+    let mut set: HashMap<String, Arc<FeatureState>> = HashMap::with_capacity(features.len());
+    for feature in features {
+        if renamed_since(feature).is_some() {
+            continue;
+        }
+        // nor does another feature that the store still has under one's new key replace it
+        if !feature.id.is_empty() && kept_ids.get(&feature.key).is_some_and(|id| *id != feature.id) {
+            kept.extend(renamed(feature).cloned());
+            continue;
+        }
+        // a key can be there twice: the source's newest is used, but a store adds the one made again at its end
+        if set.get(&feature.key).is_none_or(|other| !from_source || feature.version >= other.version) {
+            set.insert(feature.key.clone(), feature.clone());
+        }
+    }
+
+    // what the feature held under its key says of one, unless that has left the key or, in the source's own full set, was
+    // deleted and made again with another id
+    let in_its_way = |feature: &FeatureState, moved: &HashSet<String>| {
+        held.get(&feature.key).filter(|current| {
+            let made_again =
+                from_source && current.id != feature.id && !current.id.is_empty() && !feature.id.is_empty();
+            !made_again && !moved.contains(&current.id)
+        })
+    };
+    // the ids that leave their keys free; the source's own set is applied whatever the keys were
+    let mut moved: HashSet<String> = set
+        .values()
+        .filter(|feature| renamed(feature).is_some_and(|held| from_source || accepts(feature, held)))
+        .map(|feature| feature.id.clone())
+        .collect();
+    // one whose new key is refused stays where it is, and that can refuse another its own
+    loop {
+        let refused: Vec<String> = set
+            .values()
+            .filter(|feature| moved.contains(&feature.id))
+            .filter(|feature| in_its_way(feature, &moved).is_some_and(|current| !accepts(feature, current)))
+            .map(|feature| feature.id.clone())
+            .collect();
+        if refused.is_empty() {
+            break;
+        }
+        moved.retain(|id| !refused.contains(id));
+    }
+    set.retain(|_, feature| {
+        let renamed = renamed(feature).filter(|_| !from_source);
+        let current = in_its_way(feature, &moved);
+        let accepted = renamed.into_iter().chain(current).all(|held| accepts(feature, held));
+        if !accepted {
+            kept.extend(renamed.into_iter().chain(current).cloned());
+        }
+        accepted
+    });
+    for feature in kept {
+        set.entry(feature.key.clone()).or_insert(feature);
+    }
+    set
+}
+
 fn set_readiness(status: &mut Status, readiness: Readiness) -> Option<RepositoryEvent> {
     (std::mem::replace(&mut status.readiness, readiness) != readiness)
         .then_some(RepositoryEvent::Readiness(readiness))
 }
 
+/// What differs. With `new_context`, the features are the first for another context, so their values are expected to
+/// differ, and only a different version or feature is an update.
 fn changes(
     before: &HashMap<String, Arc<FeatureState>>,
     after: &HashMap<String, Arc<FeatureState>>,
+    new_context: bool,
 ) -> Option<RepositoryEvent> {
     let mut changed = Vec::new();
-    let mut reversioned = Vec::new();
+    let mut updated = Vec::new();
     for (key, feature) in after {
         match before.get(key) {
-            Some(held) if Arc::ptr_eq(held, feature) => {}
-            Some(held) if held.version == feature.version && held.id == feature.id => {
+            Some(held) if Arc::ptr_eq(held, feature) || held.same_as(feature) => {}
+            Some(held) if new_context && held.version == feature.version && held.id == feature.id => {
                 changed.push(key.clone());
             }
             _ => {
                 changed.push(key.clone());
-                reversioned.push(key.clone());
+                updated.push(key.clone());
             }
         }
     }
     for key in before.keys().filter(|key| !after.contains_key(*key)) {
         changed.push(key.clone());
-        reversioned.push(key.clone());
+        updated.push(key.clone());
     }
     changed.sort();
-    reversioned.sort();
-    (!changed.is_empty()).then_some(RepositoryEvent::FeaturesChanged { changed, reversioned })
+    updated.sort();
+    (!changed.is_empty()).then_some(RepositoryEvent::FeaturesChanged { changed, updated })
 }
 
 /// The features of a JSON list, without the entries that are not features. `None` if it is not a list.
@@ -573,7 +806,7 @@ pub(crate) fn decode_features(features: &Value) -> Option<Vec<FeatureState>> {
     let decode = |feature: &Value| match serde_json::from_value(feature.clone()) {
         Ok(feature) => Some(feature),
         Err(error) => {
-            log::warn!("skipped an invalid feature: {error}");
+            log::warn!("skipped an invalid feature: {}", why_invalid(&error));
             None
         }
     };

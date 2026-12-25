@@ -63,10 +63,19 @@ Which API key?
 Use a **client-evaluated** key (one containing `*`) in a server that acts for many users. The provider holds the
 rollout strategies and evaluates them for the context of each call, without a request.
 
-With a **server-evaluated** key, FeatureHub evaluates the strategies, and the provider holds the features of one
-context at a time. It suits a batch process or a tool that acts for one user. Resolving a flag for a different context
-fetches that context's features first, and every other call waits meanwhile. If they do not arrive within
-`wait_for_ready`, the result is a `ProviderNotReady` error.
+A **server-evaluated** key is for **one user, one provider and one context, never more**. FeatureHub evaluates the
+strategies, and the provider holds the features of that one context. It suits a batch process or a tool that acts for
+one user. Never use it in a server that handles requests for many users: that needs a client-evaluated key, with a
+context for each call.
+
+That user's own attributes may change, such as their plan. Resolving a flag with the changed context, or calling
+`provider.set_context` with it, fetches the features again, and every other call waits meanwhile. If they do not arrive
+within `wait_for_ready`, the result is a `ProviderNotReady` error.
+
+The provider refuses any other user. **Give the user's targeting key each time you resolve a flag**: the first one is the
+provider's user, and a context with a different one gets an `InvalidContext` error, without a request. A flag resolved
+with no targeting key is for an anonymous user, so if that happens first, at startup say, the real user is refused
+afterwards. Signing in or out is a change of user too. For another user, close the provider and create a new one.
 
 Reading features
 ----------------
@@ -89,6 +98,7 @@ OpenFeature's Rust SDK returns errors, and you give your default with `unwrap_or
 | `TypeMismatch`              | The feature has another type, or its value cannot be converted              |
 | `ParseError`                | A JSON feature's value is not valid JSON                                    |
 | `InvalidContext`            | The context holds something other than strings, numbers, booleans, dates or lists of them |
+| `InvalidContext`            | With a server-evaluated key, the context is another user's: that user needs a new provider |
 | `ProviderNotReady`          | No features have arrived (for this context), or the provider is closed      |
 | `General("DISABLED")`       | The feature exists, but **has no value set** (`featurehub_openfeature::DISABLED`) |
 | `General("PROVIDER_FATAL")` | FeatureHub rejected the connection (`featurehub_openfeature::PROVIDER_FATAL`) |
@@ -139,7 +149,9 @@ The interval must be at least 5 seconds, or zero to fetch the features once and 
 different interval for an environment.
 
 `header` adds a header to every request, and `http_client` uses a `reqwest::Client` of your own, with a proxy for
-instance. `reconnect_policy` sets how long streaming waits between attempts to reconnect.
+instance. Do not set `x-featurehub`, `If-None-Match` or `Last-Event-ID` as default headers of that client: they belong
+to the SDK, which cannot remove them from it. `reconnect_policy` sets how long streaming waits between attempts to
+reconnect.
 
 ### Environment variables
 
@@ -149,7 +161,7 @@ These supply what you do not set in code:
 |--------------------------------------|------------------------------------------------------------------------|
 | `FEATUREHUB_EDGE_URL`                | The host                                                               |
 | `FEATUREHUB_CLIENT_API_KEY`          | A client-evaluated API key                                             |
-| `FEATUREHUB_SERVER_API_KEY`          | A server-evaluated API key, if there is no client-evaluated one        |
+| `FEATUREHUB_SERVER_API_KEY`          | A server-evaluated API key (one user only), if the one above is not set |
 | `FEATUREHUB_CONNECT_TYPE`            | `streaming`, `active` or `passive`                                     |
 | `FEATUREHUB_CONNECT_INTERVAL`        | The poll interval                                                      |
 | `FEATUREHUB_POLLING_REQ_TIMEOUT`     | How long a poll may take. No limit by default                          |
@@ -246,7 +258,8 @@ Its last argument, `include_strategies`, decides what a request **without** a qu
 
 Another Rust server can read from yours with `features_url`. By default it evaluates strategies itself and sends no
 context, so **your server must pass `true`**, or every feature will have its default value. If your server passes
-`false`, set `send_context(true)`; the provider then holds one context at a time, as with a server-evaluated key.
+`false`, set `send_context(true)`. As with a server-evaluated key, the provider is then for one user and one context,
+never more.
 
 ```rust,no_run
 use std::time::Duration;
@@ -304,8 +317,11 @@ if result.outcome == UpdateOutcome::Forbidden {
 Extending it
 ------------
 
-* `transport` replaces how features are fetched: implement `Transport` and fill the `FeatureRepository` it is given.
-* `store` adds a `FeatureStore`, which supplies features from elsewhere and can keep a copy of those that arrive.
+* `transport` replaces how features are fetched: implement `Transport` and fill the `FeatureRepository` it is given. If
+  your source is sent the evaluation context, take a `receiver()` from the repository for each request, and fill it
+  through that: it ignores features that arrive after the context has changed.
+* `store` adds a `FeatureStore`, which supplies features from elsewhere and can keep a copy of those that arrive. If it
+  keeps each context's features apart, load them through a `receiver()` too, `with_source` naming your store.
 
 What it does not do
 -------------------
@@ -336,6 +352,18 @@ The [todo server](examples/todo-server.rs) is an example application:
 FEATUREHUB_EDGE_URL=https://edge.example.com FEATUREHUB_CLIENT_API_KEY='default/environment/key*secret' \
     cargo run --example todo-server
 ```
+
+The end-to-end tests that every FeatureHub SDK shares run against it and a real FeatureHub. They change features with
+this SDK, and check that the todo server picks each change up:
+
+```sh
+FEATUREHUB_EDGE_URL=https://edge.example.com FEATUREHUB_CLIENT_API_KEY='default/environment/key*secret' \
+    cargo test --test todo_server -- --ignored --test-threads=1 --nocapture
+```
+
+Only use an environment made for testing: they change its `FEATURE_TITLE_TO_UPPERCASE`, `FEATURE_STRING`,
+`FEATURE_NUMBER` and `FEATURE_JSON` features. The API key's service account needs permission to change values, lock
+and unlock. The [e2e-tests workflow](.github/workflows/e2e-tests.yaml) sets all of this up for each pull request.
 
 License
 -------

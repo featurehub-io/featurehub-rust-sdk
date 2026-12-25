@@ -4,10 +4,11 @@ use async_trait::async_trait;
 use reqwest::header::{HeaderMap, ACCEPT, ETAG, IF_NONE_MATCH};
 use serde_json::Value;
 
+use super::edge::split_url;
 use super::polling::{describe, etag_for, store_etag, Fetch, Fetched, StoredEtag};
 use super::TransportTarget;
-use crate::js::{decode_query_component, encode_uri_component};
-use crate::model::FeatureState;
+use crate::js::{encode_query, sendable_query};
+use crate::model::{why_invalid, FeatureState};
 use crate::repository::{FeatureRepository, Source, SourceContext};
 
 pub(crate) struct SnapshotFetch {
@@ -28,24 +29,22 @@ impl SnapshotFetch {
     }
 }
 
-/// The URL's own parameters, then the context's, which replace any of the same name.
-fn url_for(url: &str, context: &SourceContext) -> String {
+/// The URL's own parameters, then the context's, which replace any of the same name, sorted by their encoded names
+/// (feature-snapshot-protocol.yaml `client.request.url_construction`).
+pub(crate) fn url_for(url: &str, context: &SourceContext) -> String {
     if context.attributes.is_empty() {
-        return url.to_owned();
+        let url = url.split('#').next().unwrap_or_default();
+        return match url.split_once('?') {
+            Some((base, query)) => format!("{base}?{}", sendable_query(query)),
+            None => url.to_owned(),
+        };
     }
-    let (base, query) = url.split_once('?').unwrap_or((url, ""));
-    let mut parameters: Vec<String> = query
-        .split('&')
-        .filter(|part| {
-            let name = decode_query_component(part.split('=').next().unwrap_or_default());
-            !part.is_empty() && !context.attributes.contains_key(&name)
-        })
-        .map(Into::into)
-        .collect();
-    for (name, values) in &context.attributes {
-        for value in values {
-            parameters.push(format!("{}={}", encode_uri_component(name), encode_uri_component(value)));
-        }
+    let (base, mut parameters) = split_url(url, |name| !context.attributes.contains_key(name));
+    let mut attributes: Vec<_> =
+        context.attributes.iter().map(|(name, values)| (encode_query(name), values)).collect();
+    attributes.sort();
+    for (name, values) in attributes {
+        parameters.extend(values.iter().map(|value| format!("{name}={}", encode_query(value))));
     }
     format!("{base}?{}", parameters.join("&"))
 }
@@ -65,7 +64,7 @@ fn decode(body: &[u8]) -> Result<(Vec<FeatureState>, Option<String>), String> {
         return Err("the snapshot's features are not a list".into());
     }
     let features = serde_json::from_value(features)
-        .map_err(|error| format!("the snapshot has an invalid feature: {error}"))?;
+        .map_err(|error| format!("the snapshot has an invalid feature: {}", why_invalid(&error)))?;
     Ok((features, sha))
 }
 
@@ -86,7 +85,7 @@ impl Fetch for SnapshotFetch {
         if let Some(etag) = etag {
             request = request.header(IF_NONE_MATCH, etag);
         }
-        let response = request.send().await.map_err(|error| describe(&error))?;
+        let response = request.send().await.map_err(describe)?;
 
         let status = response.status();
         match status.as_u16() {
@@ -94,15 +93,17 @@ impl Fetch for SnapshotFetch {
             304 if conditional => return Ok(Fetched::Unchanged),
             // unlike FeatureHub, your own server may limit the rate of requests
             400..=428 | 430..=499 => {
-                log::error!("the features server rejected the request ({status})");
-                repository.connection_failed();
+                if !repository.connection_failed_at(Some(context.epoch)) {
+                    return Ok(Fetched::Superseded);
+                }
+                log::error!("the features server rejected the request ({})", status.as_u16());
                 return Ok(Fetched::Stopped);
             }
-            _ => return Err(format!("the features server answered {status}")),
+            _ => return Err(format!("the features server answered {}", status.as_u16())),
         }
 
         let etag = response.headers().get(ETAG).and_then(|etag| etag.to_str().ok()).map(String::from);
-        let body = response.bytes().await.map_err(|error| describe(&error))?;
+        let body = response.bytes().await.map_err(describe)?;
         let (features, sha) = decode(&body)?;
         if !repository.set_features_at(Some(context.epoch), features, Source::FeatureHub) {
             return Ok(Fetched::Superseded);
@@ -147,6 +148,7 @@ mod tests {
             r#"{"features":null}"#,
             r#"{"features":[{"id":"fv","key":"tofu","type":"STRING"}]}"#,
             r#"[{"id":"fv","key":"tofu","version":null,"type":"STRING"}]"#,
+            r#"[{"id":"fv","key":"tofu","version":"5","type":"STRING"}]"#,
         ] {
             assert!(decode(invalid.as_bytes()).is_err(), "{invalid}");
         }

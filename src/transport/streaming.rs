@@ -98,8 +98,9 @@ enum Next {
 #[derive(Default)]
 struct LastEventId {
     id: Option<String>,
-    /// An event could not be read, so no id is kept until every feature has arrived again.
-    lost_event: bool,
+    /// An event could not be read, or was not applied because a new context's full set had not arrived: no id is kept
+    /// until every feature has arrived, as Edge would take it that everything before it had.
+    needs_full_set: bool,
 }
 
 /// What a connection leaves for those after it.
@@ -125,7 +126,10 @@ impl Streamer {
         loop {
             let context = self.target.repository.context();
             if epoch.replace(context.epoch) != Some(context.epoch) {
-                progress.last_event = LastEventId::default(); // it belongs to the last context
+                // they belong to the last context: this one's connection finds out for itself
+                let needs_full_set = self.target.repository.status().awaiting_context;
+                progress.last_event = LastEventId { id: None, needs_full_set };
+                failures = 0;
             }
             let new_context = |status: &crate::repository::Status| status.epoch != context.epoch;
 
@@ -144,8 +148,10 @@ impl Streamer {
             let (clean, base, reason) = match end {
                 End::Stopped => return,
                 End::Status(code) if (400..500).contains(&code) || !(policy.retry_status)(code) => {
+                    if !self.target.repository.connection_failed_at(epoch) {
+                        continue;
+                    }
                     log::error!("FeatureHub rejected the stream with status {code}");
-                    self.target.repository.connection_failed();
                     return;
                 }
                 End::Status(code) => (false, policy.status_delay, format!("status {code}")),
@@ -174,8 +180,10 @@ impl Streamer {
             } else {
                 failures = failures.saturating_add(1);
                 if policy.max_attempts.is_some_and(|max| failures >= max) {
+                    if !self.target.repository.connection_failed_at(epoch) {
+                        continue;
+                    }
                     log::error!("the stream failed {failures} times in a row, giving up: {reason}");
-                    self.target.repository.connection_failed();
                     return;
                 }
                 log::warn!("the stream failed, reconnecting: {reason}");
@@ -212,7 +220,7 @@ impl Streamer {
         };
         let response = match response {
             Ok(response) => response,
-            Err(error) => return End::NotOpened(describe(&error)),
+            Err(error) => return End::NotOpened(describe(error)),
         };
         if response.status() != 200 {
             return End::Status(response.status().as_u16());
@@ -220,7 +228,8 @@ impl Streamer {
         if let Some(content_type) = response.headers().get(CONTENT_TYPE) {
             let content_type = String::from_utf8_lossy(content_type.as_bytes()).to_ascii_lowercase();
             if content_type.split(';').next().map(str::trim) != Some("text/event-stream") {
-                return End::NotOpened(format!("the response is {content_type}, not an event stream"));
+                // without what it is: a proxy's own words can repeat the URL (`request_url.in_logs`)
+                return End::NotOpened("the response is not an event stream: check its Content-Type".into());
             }
         }
 
@@ -236,7 +245,7 @@ impl Streamer {
             };
             let bytes = match chunk {
                 Some(Ok(bytes)) => bytes,
-                Some(Err(error)) => return End::Closed { bye: false, reason: describe(&error) },
+                Some(Err(error)) => return End::Closed { bye: false, reason: describe(error) },
                 None => return End::Closed { bye: false, reason: "the stream ended".into() },
             };
             for event in parser.push(&bytes) {
@@ -273,13 +282,13 @@ fn handle(
         Applied::Stop => return Next::Stop,
         Applied::Unreadable => {
             // the next connection asks for every feature: an id would say this event had been received
-            *last_event = LastEventId { id: None, lost_event: true };
+            *last_event = LastEventId { id: None, needs_full_set: true };
             return Next::Continue;
         }
-        Applied::FullSet => last_event.lost_event = false,
+        Applied::FullSet => last_event.needs_full_set = false,
         Applied::Other => {}
     }
-    if let (Some(id), false) = (event.id, last_event.lost_event) {
+    if let (Some(id), false) = (event.id, last_event.needs_full_set) {
         last_event.id = Some(id);
     }
     let known = ["ack", "features", "feature", "delete_feature", "config", "bye"];
