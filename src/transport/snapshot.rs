@@ -96,10 +96,10 @@ impl Fetch for SnapshotFetch {
                 if !repository.connection_failed_at(Some(context.epoch)) {
                     return Ok(Fetched::Superseded);
                 }
-                log::error!("the features server rejected the request ({status})");
+                log::error!("the features server rejected the request ({})", status.as_u16());
                 return Ok(Fetched::Stopped);
             }
-            _ => return Err(format!("the features server answered {status}")),
+            _ => return Err(format!("the features server answered {}", status.as_u16())),
         }
 
         let etag = response.headers().get(ETAG).and_then(|etag| etag.to_str().ok()).map(String::from);

@@ -70,6 +70,36 @@ async fn serve(status: u16, feature: &'static str) -> String {
     address
 }
 
+/// Answers with a status whose text, and whose Content-Type, are the request's own URL and context: axum has its own
+/// text for each status, so this writes the answer itself (conformance `errors-in-logs`).
+async fn echo(status: u16) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let (mut request, mut buffer) = (Vec::new(), [0; 4096]);
+                while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+                    match socket.read(&mut buffer).await {
+                        Ok(read) if read > 0 => request.extend_from_slice(&buffer[..read]),
+                        _ => return,
+                    }
+                }
+                let request = String::from_utf8_lossy(&request).into_owned();
+                let context =
+                    request.lines().find(|line| line.starts_with("x-featurehub")).unwrap_or_default();
+                let said = format!("{} {context}", request.lines().next().unwrap_or_default());
+                let head = format!("HTTP/1.1 {status} {said}\r\ncontent-type: {said}");
+                let answer = format!("{head}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                let _ = socket.write_all(answer.as_bytes()).await;
+            });
+        }
+    });
+    address
+}
+
 async fn use_provider(builder: FeatureHubProviderBuilder) {
     let policy = ReconnectPolicy { max_attempts: Some(2), max_delay: Duration::ZERO, ..Default::default() };
     let builder = builder.reconnect_policy(policy).wait_for_ready(Duration::from_millis(600));
@@ -122,6 +152,9 @@ async fn nothing_logged_or_reported_has_a_secret() {
     ] {
         hosts.push(serve(200, page).await);
     }
+    for status in [200, 403, 500, 503, 599] {
+        hosts.push(echo(status).await);
+    }
     hosts.push("127.0.0.1:1".to_owned()); // nothing listens there
     hosts.push("[orm".to_owned()); // not a URL
     let api_key = format!("default/isaan/{KEY}");
@@ -163,6 +196,9 @@ async fn nothing_logged_or_reported_has_a_secret() {
         "invalid JSON",
         "invalid feature",
         "not an http or https URL",
+        "not an event stream",
+        "answered 503",
+        "answered 500",
     ] {
         assert!(heard.iter().any(|line| line.contains(expected)), "nothing said {expected:?}");
     }

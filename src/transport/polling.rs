@@ -393,10 +393,13 @@ impl Fetch for EdgeFetch {
                 if !repository.connection_failed_at(Some(context.epoch)) {
                     return Ok(Fetched::Superseded);
                 }
-                log::error!("FeatureHub rejected the request for features ({status}): check the API key");
+                log::error!(
+                    "FeatureHub rejected the request for features ({}): check the API key",
+                    status.as_u16()
+                );
                 return Ok(Fetched::Stopped);
             }
-            _ => return Err(format!("FeatureHub answered {status}")),
+            _ => return Err(format!("FeatureHub answered {}", status.as_u16())),
         }
 
         let etag = response.headers().get(ETAG).and_then(|etag| etag.to_str().ok()).map(Into::into);

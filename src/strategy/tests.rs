@@ -89,7 +89,7 @@ fn specification() -> Value {
 fn specification_vectors() {
     let specification = specification();
     let mut failures = Vec::new();
-    for (section, count) in [("matchers", 39), ("utc", 6), ("lists", 18), ("unicode", 5)] {
+    for (section, count) in [("matchers", 44), ("utc", 6), ("lists", 18), ("unicode", 5)] {
         let cases = specification[section].as_array().unwrap();
         assert_eq!(cases.len(), count, "{section}");
         failures.extend(cases.iter().filter(|case| {

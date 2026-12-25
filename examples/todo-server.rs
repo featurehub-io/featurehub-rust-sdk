@@ -49,8 +49,16 @@ type Shared = State<Arc<App>>;
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init();
 
-    // the URL, API key and how to connect all come from the FEATUREHUB_ environment variables
-    let provider = FeatureHubProvider::builder().build()?;
+    // the URL and how to connect come from the FEATUREHUB_ environment variables too
+    let api_key = std::env::var("FEATUREHUB_CLIENT_API_KEY").unwrap_or_default();
+    if !api_key.contains('*') {
+        return Err(
+            "set FEATUREHUB_CLIENT_API_KEY to a client-evaluated API key (one containing *): this server \
+                    has many users, and a server-evaluated key is for one"
+                .into(),
+        );
+    }
+    let provider = FeatureHubProvider::builder().api_key(api_key).build()?;
     let mut api = OpenFeature::singleton_mut().await;
     api.set_provider(provider.clone()).await;
     let app = App { features: api.create_client(), provider, todos: Mutex::default() };
