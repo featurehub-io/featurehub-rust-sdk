@@ -188,6 +188,22 @@ async fn nothing_logged_or_reported_has_a_secret() {
     });
     futures_util::future::join_all(uses).await;
 
+    // a parser's message can quote the file
+    let file = std::env::temp_dir().join(format!("featurehub-logs-{}.yaml", std::process::id()));
+    for text in [
+        format!("flagValues:\n  dish: *{PASSWORD}\n"),
+        format!("flagValues:\n  {PASSWORD}: 1\n  {PASSWORD}: 2\n"),
+        format!("flagValues:\n  dish: \"{PASSWORD}\n"),
+        format!("flagValues:\n  dish: !{PASSWORD}!{QUERY} 1\n"),
+        format!("flagValues: {PASSWORD}\n"),
+        format!("{PASSWORD}\n"),
+    ] {
+        std::fs::write(&file, text).unwrap();
+        let yaml = FeatureHubProvider::builder().store(LocalYamlStore::with_file(&file));
+        use_provider(yaml.interceptor(LocalYamlInterceptor::with_file(&file))).await;
+    }
+    std::fs::remove_file(&file).unwrap();
+
     let heard = HEARD.lock().unwrap().clone();
     for expected in [
         "could not fetch",
@@ -199,6 +215,8 @@ async fn nothing_logged_or_reported_has_a_secret() {
         "not an event stream",
         "answered 503",
         "answered 500",
+        "not valid YAML at line 2",
+        "no flagValues map",
     ] {
         assert!(heard.iter().any(|line| line.contains(expected)), "nothing said {expected:?}");
     }

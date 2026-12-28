@@ -126,6 +126,56 @@ async fn resolving_before_initialisation_makes_no_request() {
     }
 }
 
+/// Conformance `first-request-has-context`: nor do flags that are read all the while, there or not.
+#[tokio::test]
+async fn reading_while_the_context_is_on_its_way_makes_no_other_request() {
+    let plan = |plan: &str| {
+        EvaluationContext::default().with_targeting_key("lingling").with_custom_field("plan", plan)
+    };
+    for mode in MODES {
+        for interval in [Duration::ZERO, Duration::from_secs(60)] {
+            let what = format!("{mode:?}, {interval:?}");
+            let server = Server::start(|asked| served(asked, None, 200).after(millis(100))).await;
+            let builder = edge(&server, SERVER_KEY).mode(mode).poll_interval(interval);
+            let provider = builder.build().unwrap();
+            let read_until = async |context: &EvaluationContext, done: &std::cell::Cell<bool>| {
+                let mut reads = Vec::new();
+                while !done.get() {
+                    for key in ["dish", "not-there"] {
+                        let (provider, context) = (provider.clone(), context.clone());
+                        reads.push(tokio::spawn(async move {
+                            let _ = provider.resolve_string_value(key, &context).await;
+                        }));
+                    }
+                    tokio::time::sleep(millis(10)).await;
+                }
+                for read in reads {
+                    read.await.unwrap();
+                }
+            };
+            for (count, name) in [(1, "free"), (2, "paid")] {
+                let (context, done) = (plan(name), std::cell::Cell::new(false));
+                let _ = provider.resolve_string_value("not-there", &plan("free")).await;
+                let change = async {
+                    if count == 1 {
+                        provider.clone().initialize(&context).await;
+                    } else {
+                        provider.set_context(&context).await.unwrap();
+                    }
+                    done.set(true);
+                };
+                tokio::join!(change, read_until(&context, &done));
+                let found = provider.resolve_string_value("dish", &context).await.unwrap().value;
+                assert_eq!(found, format!("for plan={name},userkey=lingling"), "{what}");
+                tokio::time::sleep(millis(30)).await;
+                let asked = server.asked();
+                assert_eq!(asked.len(), count, "{what}");
+                all_for(&asked[count - 1..], &format!("plan={name},userkey=lingling"), &what);
+            }
+        }
+    }
+}
+
 /// What ends a source for good.
 const ENDS: [&str; 3] = ["403", "236", "failure"];
 

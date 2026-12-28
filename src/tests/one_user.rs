@@ -72,6 +72,47 @@ async fn another_user_is_refused_and_changes_nothing() {
     }
 }
 
+/// Conformance `another-user-after-restart`: here a closed provider cannot be started again, by anybody.
+#[tokio::test]
+async fn a_closed_provider_is_not_free_for_another_user() {
+    for mode in [ConnectMode::Streaming, ConnectMode::ActivePolling, ConnectMode::PassivePolling] {
+        let server = Server::start(evaluated).await;
+        let interval = millis(if mode == ConnectMode::PassivePolling { 1 } else { 60_000 });
+        let configured = || edge(&server, SERVER_KEY).mode(mode).poll_interval(interval).build().unwrap();
+        let provider = configured();
+        provider.clone().initialize(&user("lingling")).await;
+        assert_eq!(read(&provider, &user("lingling")).await.unwrap(), "userkey=lingling");
+        provider.close();
+        tokio::time::sleep(millis(20)).await;
+        let (count, held) = (server.count(), provider.repository().context_header());
+
+        for other in [user("kornnaphat"), nobody()] {
+            // closed, and then after trying to start it again
+            for _ in 0..2 {
+                for refused in
+                    [read(&provider, &other).await.map(drop), provider.set_context(&other).await.map(drop)]
+                {
+                    let error = refused.expect_err("another user");
+                    assert_eq!(error.code, EvaluationErrorCode::ProviderNotReady, "{mode:?}");
+                    let message = error.message.unwrap();
+                    assert!(message.contains("create a new one"), "{message}");
+                    assert!(!message.contains("lingling") && !message.contains("kornnaphat"), "{message}");
+                }
+                provider.clone().initialize(&other).await;
+            }
+        }
+        tokio::time::sleep(millis(20)).await;
+        assert_eq!(server.count(), count, "{mode:?}: no request");
+        assert_eq!(provider.repository().context_header(), held, "{mode:?}");
+        let dish = provider.repository().feature("dish").unwrap();
+        assert_eq!(dish.value, json!("userkey=lingling"), "{mode:?}");
+
+        let new = configured();
+        new.clone().initialize(&user("kornnaphat")).await;
+        assert_eq!(read(&new, &user("kornnaphat")).await.unwrap(), "userkey=kornnaphat");
+    }
+}
+
 #[tokio::test]
 async fn the_users_own_attributes_may_change() {
     let server = Server::start(evaluated).await;
@@ -176,6 +217,17 @@ async fn keys_are_compared_exactly_and_an_empty_one_is_none() {
     let provider = provider_for(user("lingling")).await;
     for other in ["LingLing", "lingling ", ""] {
         assert_refused(read(&provider, &user(other)).await, other);
+    }
+    // they look the same: an é, and an e with an accent after it
+    for (first, other) in [("lingl\u{e9}", "lingle\u{301}"), ("lingle\u{301}", "lingl\u{e9}")] {
+        let provider = provider_for(user(first)).await;
+        let asked = server.count();
+        let refused = read(&provider, &user(other)).await;
+        let message = format!("{refused:?}");
+        assert!(!message.contains(first) && !message.contains(other), "{message}");
+        assert_refused(refused, "one that looks the same");
+        assert_eq!(server.count(), asked);
+        read(&provider, &user(first)).await.unwrap();
     }
     for (first, same) in [(nobody(), user("")), (user(""), nobody())] {
         let provider = provider_for(first).await;

@@ -27,7 +27,7 @@ fn default_path() -> PathBuf {
 /// The file's `flagValues`. A file that cannot be read has none.
 fn read(path: &Path) -> Map<String, Value> {
     let read = || {
-        let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+        let text = std::fs::read_to_string(path).map_err(|error| error.kind().to_string())?;
         parse(&text)
     };
     read().unwrap_or_else(|error| {
@@ -36,8 +36,17 @@ fn read(path: &Path) -> Map<String, Value> {
     })
 }
 
+/// Where the file is wrong, without the parser's message, which can quote it (`request_url.in_logs`).
+fn why_unreadable(error: &serde_yaml_ng::Error) -> String {
+    match error.location() {
+        Some(at) => format!("it is not valid YAML at line {}", at.line()),
+        None => "it is not valid YAML".into(),
+    }
+}
+
 fn parse(text: &str) -> Result<Map<String, Value>, String> {
-    let document: serde_yaml_ng::Value = serde_yaml_ng::from_str(text).map_err(|error| error.to_string())?;
+    let document: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(text).map_err(|error| why_unreadable(&error))?;
     match document.get("flagValues").map(to_json) {
         Some(Value::Object(values)) => Ok(values),
         _ => Err("it has no flagValues map".into()),
