@@ -1191,13 +1191,14 @@ async fn the_hosts_query_comes_first_wherever_edge_is_asked() {
 }
 
 #[tokio::test]
-async fn the_hosts_query_is_sent_byte_for_byte() {
+async fn the_hosts_path_and_query_are_sent_byte_for_byte() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     // the request line as it is on the wire: a server's library could change it
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let query = "t=%7e%7E%41%2d%e0+x%20&flag&t=2";
-    let host = format!("http://{}/edge/?{query}", listener.local_addr().unwrap());
+    let path = "/edge%7eb%7E%2d";
+    let host = format!("http://{}{path}/?{query}", listener.local_addr().unwrap());
     let request_line = || async {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut line = String::new();
@@ -1212,9 +1213,9 @@ async fn the_hosts_query_is_sent_byte_for_byte() {
     for (mode, expected) in [
         (
             ConnectMode::PassivePolling,
-            format!("GET /edge/features?{query}&apiKey=default%2Fling%2Form*kwong&{own} HTTP/1.1"),
+            format!("GET {path}/features?{query}&apiKey=default%2Fling%2Form*kwong&{own} HTTP/1.1"),
         ),
-        (ConnectMode::Streaming, format!("GET /edge/features/{CLIENT_KEY}?{query}&{own} HTTP/1.1")),
+        (ConnectMode::Streaming, format!("GET {path}/features/{CLIENT_KEY}?{query}&{own} HTTP/1.1")),
     ] {
         let mut builder = builder().host(&host).api_key(CLIENT_KEY).mode(mode);
         if mode != ConnectMode::Streaming {
@@ -1227,7 +1228,7 @@ async fn the_hosts_query_is_sent_byte_for_byte() {
     let updater = FeatureUpdater::new(&host, CLIENT_KEY).unwrap();
     let update = FeatureUpdate::lock();
     let (line, _) = tokio::join!(request_line(), updater.update("tofu", &update));
-    assert_eq!(line, format!("PUT /edge/features/{CLIENT_KEY}/tofu?{query} HTTP/1.1"));
+    assert_eq!(line, format!("PUT {path}/features/{CLIENT_KEY}/tofu?{query} HTTP/1.1"));
 }
 
 #[tokio::test]
