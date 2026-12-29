@@ -149,6 +149,54 @@ async fn with_an_interval_of_zero_initialisation_fails_with_its_request() {
     }
 }
 
+/// With no shutdown between, and with the context of the one user, which may not have been known at first.
+#[tokio::test]
+async fn one_that_failed_can_be_initialised_again() {
+    for mode in [ConnectMode::Streaming, ConnectMode::ActivePolling, ConnectMode::PassivePolling] {
+        for key in [SERVER_KEY, CLIENT_KEY] {
+            for interval in [Duration::ZERO, millis(50)] {
+                for known in [true, false] {
+                    let what = format!("{mode:?}, {key}, {interval:?}, known: {known}");
+                    let working = Arc::new(AtomicBool::new(false));
+                    let works = working.clone();
+                    let server = Server::start(move |asked| match works.load(Ordering::SeqCst) {
+                        false => Answer::status(503),
+                        true if asked.path == "/features" => evaluated(asked),
+                        true => {
+                            let free = json!([string("dish", 1, "free")]);
+                            Answer::events(vec![(Duration::ZERO, event("features", None, &free))], true)
+                        }
+                    })
+                    .await;
+                    let policy = ReconnectPolicy { max_delay: millis(20), ..Default::default() };
+                    let builder = edge(&server, key).mode(mode).reconnect_policy(policy);
+                    let provider =
+                        builder.poll_interval(interval).wait_for_ready(millis(300)).build().unwrap();
+                    let mut events = provider.events();
+                    let context = if known { on_plan("free") } else { EvaluationContext::default() };
+                    provider.clone().initialize(&context).await;
+                    let failed = events.try_recv();
+                    assert!(matches!(failed, Ok(ProviderEvent::Error { fatal: false, .. })), "{what}");
+
+                    working.store(true, Ordering::SeqCst);
+                    let count = server.count();
+                    provider.clone().initialize(&on_plan("free")).await;
+                    assert_eq!(events.try_recv(), Ok(ProviderEvent::Ready), "{what}");
+                    assert_eq!(provider.status(), ProviderStatus::Ready, "{what}");
+                    assert_eq!(read(&provider, "free").await, Ok("free".into()), "{what}");
+                    if key == SERVER_KEY {
+                        let last = server.asked().pop().unwrap();
+                        assert_eq!(last.header("x-featurehub"), Some("plan=free,userkey=lingling"), "{what}");
+                    }
+                    if interval.is_zero() && mode != ConnectMode::Streaming {
+                        assert_eq!(server.count(), count + 1, "{what}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Conformance `initialise-after-shutdown`: here a new provider is needed.
 #[tokio::test]
 async fn a_closed_provider_says_it_cannot_be_initialised_again() {

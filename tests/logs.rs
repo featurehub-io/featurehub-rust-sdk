@@ -125,8 +125,22 @@ async fn use_provider(builder: FeatureHubProviderBuilder) {
     }
 }
 
+const SECRETS: [&str; 5] = [USER, PASSWORD, QUERY, KEY, CONTEXT];
+/// Set where the test runs itself, to see what libraries print.
+const INNER: &str = "FEATUREHUB_LOGS_TEST_INNER";
+
 #[tokio::test(flavor = "multi_thread")]
 async fn nothing_logged_or_reported_has_a_secret() {
+    if std::env::var_os(INNER).is_none() {
+        let mut itself = std::process::Command::new(std::env::current_exe().unwrap());
+        itself.args(["--exact", "nothing_logged_or_reported_has_a_secret", "--nocapture"]);
+        let output = itself.env(INNER, "1").output().unwrap();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        let printed = format!("{}{}", text(&output.stdout), text(&output.stderr));
+        assert!(output.status.success() && printed.contains("1 passed"), "{printed}");
+        assert!(!SECRETS.iter().any(|secret| printed.contains(secret)), "printed: {printed}");
+        return;
+    }
     log::set_logger(&Recorder).unwrap();
     log::set_max_level(log::LevelFilter::Trace);
 
@@ -197,6 +211,7 @@ async fn nothing_logged_or_reported_has_a_secret() {
         format!("flagValues:\n  dish: !{PASSWORD}!{QUERY} 1\n"),
         format!("flagValues: {PASSWORD}\n"),
         format!("{PASSWORD}\n"),
+        format!("%{PASSWORD} 1\n---\nflagValues:\n  dish: tofu\n"),
     ] {
         std::fs::write(&file, text).unwrap();
         let yaml = FeatureHubProvider::builder().store(LocalYamlStore::with_file(&file));
@@ -220,9 +235,7 @@ async fn nothing_logged_or_reported_has_a_secret() {
     ] {
         assert!(heard.iter().any(|line| line.contains(expected)), "nothing said {expected:?}");
     }
-    let leaks: Vec<_> = heard
-        .iter()
-        .filter(|line| [USER, PASSWORD, QUERY, KEY, CONTEXT].iter().any(|secret| line.contains(secret)))
-        .collect();
+    let leaks: Vec<_> =
+        heard.iter().filter(|line| SECRETS.iter().any(|secret| line.contains(secret))).collect();
     assert!(leaks.is_empty(), "{} of {}: {leaks:#?}", leaks.len(), heard.len());
 }

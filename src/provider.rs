@@ -64,7 +64,7 @@ struct Emitted {
     fatal: bool,
     /// The provider is closed: nothing is emitted after.
     closed: bool,
-    /// The provider was initialised after it was closed, which is an error.
+    /// The last initialisation was refused: the provider was closed, or it was for another user.
     refused: bool,
 }
 
@@ -84,6 +84,7 @@ impl Events {
         }
         if status.has_features && !emitted.ready && !emitted.fatal {
             emitted.ready = true;
+            emitted.refused = false;
             self.send(ProviderEvent::Ready);
         }
         if emitted.ready && status.stopped() && !emitted.stale {
@@ -399,29 +400,44 @@ impl FeatureHubProvider {
 
     async fn connect(&self, context: &EvaluationContext) {
         let deadline = self.deadline();
-        let Config { repository, polling, .. } = &self.0.config;
+        let Config { repository, polling, sends_context, .. } = &self.0.config;
+        let context = sends_context.then(|| FeatureContext::from_open_feature(context)).and_then(|context| {
+            context.inspect_err(|error| log::warn!("the global evaluation context is not used: {error}")).ok()
+        });
+        let nobody_yet = self.0.user.lock().unwrap_or_else(PoisonError::into_inner).is_none();
+        if let Some(context) = &context {
+            // with no key, it is not known yet whose it is, unless this is not the first time (`no_user_key`)
+            if context.user().is_some() || (!nobody_yet && self.0.started.load(Ordering::SeqCst)) {
+                if let Err(error) = self.check_user(context) {
+                    return self.refuse_initialisation(false, error.message.unwrap_or_default());
+                }
+            }
+        }
+        self.accept_initialisation();
         let _initialising = Initialising(self);
         if !self.0.started.swap(true, Ordering::SeqCst) {
-            if self.0.config.sends_context {
-                match FeatureContext::from_open_feature(context) {
-                    // with no key, it is not known yet whose it is
-                    Ok(context) => match context.user().map_or(Ok(()), |_| self.check_user(&context)) {
-                        Ok(()) => {
-                            let wire = context.wire();
-                            repository.start_context(&header_of(&wire), wire);
-                        }
-                        Err(_) => log::error!(
-                            "the global evaluation context is not used: this provider already has another user"
-                        ),
-                    },
-                    Err(error) => log::warn!("the global evaluation context is not used: {error}"),
-                }
+            if let Some(context) = context {
+                let wire = context.wire();
+                repository.start_context(&header_of(&wire), wire);
             }
             self.0.context_known.store(true, Ordering::SeqCst);
             if let Err(error) = self.start(deadline).await {
                 if error.is_panic() {
                     std::panic::resume_unwind(error.into_panic()); // a store's own, which the application is to see
                 }
+            }
+        } else {
+            // the connection is as it was: only what it did not know, or no longer does by itself, is asked for
+            let ended = self.0.events.emitted().initialised;
+            match (context.filter(|context| nobody_yet && context.user().is_some()), polling) {
+                (Some(context), _) => {
+                    // what is below says whether they came
+                    let _ = self.await_context(&context, deadline, ended).await;
+                }
+                (None, Some(polling)) if ended && polling.asks_once() && !repository.status().fetched => {
+                    polling.start().await;
+                }
+                _ => {}
             }
         }
 
@@ -456,6 +472,25 @@ impl FeatureHubProvider {
         // one that was only not ready in time can still become ready
         if repository.status().readiness == Readiness::Failed {
             Attached::close(&self.0.attached);
+        }
+    }
+
+    /// OpenFeature's initialisation has no result to give the error in: it is logged, and is an event.
+    fn refuse_initialisation(&self, fatal: bool, message: String) {
+        log::error!("{message}");
+        let mut emitted = self.0.events.emitted();
+        if emitted.closed && !fatal {
+            return; // closed meanwhile
+        }
+        emitted.refused = true;
+        self.0.events.send(ProviderEvent::Error { fatal, message });
+    }
+
+    /// After one that was refused, what the provider has come to is emitted again.
+    fn accept_initialisation(&self) {
+        let mut emitted = self.0.events.emitted();
+        if emitted.refused && !emitted.closed {
+            *emitted = Emitted { initialised: emitted.initialised, ..Default::default() };
         }
     }
 
@@ -650,11 +685,7 @@ async fn keep_asking(polling: Option<&PollingTransport>) {
 impl FeatureProvider for FeatureHubProvider {
     async fn initialize(&mut self, context: &EvaluationContext) {
         if self.is_closed() {
-            // OpenFeature's initialisation has no result to give the error in
-            log::error!("{SHUT_DOWN}");
-            self.0.events.emitted().refused = true;
-            self.0.events.send(ProviderEvent::Error { fatal: true, message: SHUT_DOWN.into() });
-            return;
+            return self.refuse_initialisation(true, SHUT_DOWN.into());
         }
         let _ = self.unless_closed(self.connect(context)).await; // closing it meanwhile is no failure
     }

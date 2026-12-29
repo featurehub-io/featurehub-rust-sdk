@@ -77,6 +77,13 @@ provider's user, and a context with a different one gets an `InvalidContext` err
 with no targeting key is for an anonymous user, so if that happens first, at startup say, the real user is refused
 afterwards. Signing in or out is a change of user too. For another user, close the provider and create a new one.
 
+The same goes for giving the provider to OpenFeature again, such as under another name, once it has a user. OpenFeature
+then initialises it with the global evaluation context. If that has no targeting key, or another user's, the provider
+sends a `ProviderEvent::Error` and makes no request, and its flags still resolve for its own user. Set the user's
+targeting key in the global evaluation context first, or create a new provider.
+
+A provider that has been closed cannot be used or initialised again, by anyone: create a new one.
+
 Reading features
 ----------------
 
