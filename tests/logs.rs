@@ -203,6 +203,34 @@ async fn nothing_logged_or_reported_has_a_secret() {
     });
     futures_util::future::join_all(uses).await;
 
+    // hosts that are not URLs, or not the ones they look like (conformance `urls-in-logs`)
+    for host in [
+        "edge.example.com".to_owned(),
+        format!("edge.example.com/{PASSWORD}?token={QUERY}"),
+        format!("{USER}:{PASSWORD}@edge.example.com"),
+        format!("{USER}:{PASSWORD}@edge.example.com/path?token={QUERY}"),
+        format!("//{USER}:{PASSWORD}@edge.example.com"),
+        format!("http://{USER}:{PASSWORD}/path?token={QUERY}"), // the password is read as the port
+        format!("http://{USER}:{PASSWORD}"),
+        format!("http://{USER}:{PASSWORD}@"),
+    ] {
+        let builder = || FeatureHubProvider::builder().wait_for_ready(Duration::from_millis(600));
+        for (what, built) in [
+            ("host", builder().host(&host).api_key(api_key).build()),
+            ("features URL", builder().features_url(&host).send_context(true).build()),
+        ] {
+            let error = built.err().unwrap_or_else(|| panic!("a {what} that is not a URL was accepted"));
+            hear(format!("{error} {error:?} {error:#?}"));
+            let mut cause = std::error::Error::source(&error);
+            while let Some(error) = cause {
+                hear(format!("{error} {error:?}"));
+                cause = error.source();
+            }
+        }
+        let error = FeatureUpdater::new(&host, api_key).expect_err("the updater accepted it");
+        hear(format!("{error} {error:?} {error:#?}"));
+    }
+
     // a parser's message can quote the file
     let file = std::env::temp_dir().join(format!("featurehub-logs-{}.yaml", std::process::id()));
     for text in [

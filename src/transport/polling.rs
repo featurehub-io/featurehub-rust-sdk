@@ -229,6 +229,11 @@ impl PollingTransport {
         }
     }
 
+    /// Whether polling is passive, and asks when a flag is next resolved.
+    pub(crate) fn is_due(&self) -> bool {
+        self.0.passive && !self.0.configured.is_zero() && self.0.is_stale()
+    }
+
     /// Whether nothing asks again by itself after a request that failed.
     pub(crate) fn asks_once(&self) -> bool {
         self.0.configured.is_zero()
@@ -262,7 +267,7 @@ impl Transport for PollingTransport {
     }
 
     async fn refresh_if_stale(&self) {
-        if self.0.passive && !self.0.configured.is_zero() && self.0.is_stale() {
+        if self.is_due() {
             let poller = self.0.clone();
             let _ = tokio::spawn(async move { poller.request(Request::IfStale).await }).await;
         }
