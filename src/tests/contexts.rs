@@ -176,6 +176,36 @@ async fn reading_while_the_context_is_on_its_way_makes_no_other_request() {
     }
 }
 
+/// Conformance `early-context-features`. Changing the context and marking the repository stale are one step, so a read
+/// can only come after both, and before the change has asked for the features.
+#[tokio::test]
+async fn features_that_a_read_fetched_first_are_not_asked_for_again() {
+    let server = Server::start(|asked| served(asked, None, 200)).await;
+    let builder = edge(&server, SERVER_KEY).mode(ConnectMode::PassivePolling).poll_interval(millis(50));
+    let provider = builder.build().unwrap();
+    let plan = |plan: &str| {
+        EvaluationContext::default().with_targeting_key("lingling").with_custom_field("plan", plan)
+    };
+    provider.clone().initialize(&plan("free")).await;
+    tokio::time::sleep(millis(80)).await;
+    let count = server.count();
+
+    // the steps of a change to paid, with a read between them
+    let (repository, transport) = (provider.repository(), provider.transport().unwrap());
+    let wire = crate::context::FeatureContext::from_open_feature(&plan("paid")).unwrap().wire();
+    assert!(repository.change_context(&crate::context::header_of(&wire), wire));
+    assert_eq!(repository.readiness(), Readiness::Stale);
+    let read = provider.resolve_string_value("dish", &plan("paid")).await.unwrap().value;
+    assert_eq!(read, "for plan=paid,userkey=lingling");
+    transport.context_changed().await;
+
+    assert_eq!(repository.readiness(), Readiness::Ready);
+    provider.set_context(&plan("paid")).await.unwrap(); // the wait for it ends
+    let asked = server.asked();
+    assert_eq!(asked.len(), count + 1);
+    all_for(&asked[count..], "plan=paid,userkey=lingling", "paid");
+}
+
 /// What ends a source for good.
 const ENDS: [&str; 3] = ["403", "236", "failure"];
 

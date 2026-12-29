@@ -1,7 +1,10 @@
 //! A source that is sent the context is for one user (featurehub-protocol.yaml
 //! `providers.context_change.single_context.one_user`). These are the only tests that try another.
 
-use open_feature::provider::FeatureProvider;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use open_feature::provider::{FeatureProvider, ProviderStatus};
 use open_feature::{EvaluationContext, EvaluationErrorCode, EvaluationResult};
 use serde_json::json;
 
@@ -154,15 +157,110 @@ async fn of_two_users_at_once_only_one_is_served() {
     }
 }
 
+/// The provider's own error, as OpenFeature's initialisation has no result to give one in.
+fn assert_initialisation_refused(events: &mut tokio::sync::broadcast::Receiver<ProviderEvent>, what: &str) {
+    match events.try_recv() {
+        Ok(ProviderEvent::Error { fatal: false, message }) => {
+            assert!(message.contains("create a new"), "{what}: {message}");
+            assert!(!message.contains("lingling") && !message.contains("kornnaphat"), "{what}: {message}");
+        }
+        other => panic!("{what}: {other:?}"),
+    }
+}
+
 #[tokio::test]
-async fn connecting_for_another_user_keeps_the_first() {
+async fn initialising_for_another_user_fails_and_keeps_the_first() {
     let server = Server::start(evaluated).await;
     let provider = edge(&server, SERVER_KEY).poll_interval(millis(0)).build().unwrap();
     provider.set_context(&user("lingling")).await.unwrap();
+    let mut events = provider.events();
     provider.clone().initialize(&user("kornnaphat")).await;
+    assert_initialisation_refused(&mut events, "the first time");
+    assert_eq!(provider.status(), ProviderStatus::Error);
     assert_eq!(read(&provider, &user("lingling")).await.unwrap(), "userkey=lingling");
     assert_refused(read(&provider, &user("kornnaphat")).await, "the one it was initialised with");
+
+    // the first time, a context that names nobody is only OpenFeature's global one
+    provider.clone().initialize(&nobody()).await;
+    assert_eq!(events.try_recv(), Ok(ProviderEvent::Ready));
+    assert_eq!(provider.status(), ProviderStatus::Ready);
+    provider.clone().initialize(&user("kornnaphat")).await;
+    assert_initialisation_refused(&mut events, "again");
     assert!(server.asked().iter().all(|asked| asked.header("x-featurehub") == Some("userkey=lingling")));
+    assert_eq!(server.count(), 1);
+}
+
+/// Conformance `another-user-after-restart`: initialising again with no user key, once the user is known.
+#[tokio::test]
+async fn initialising_again_with_no_user_key_fails_once_the_user_is_known() {
+    for mode in [ConnectMode::Streaming, ConnectMode::ActivePolling, ConnectMode::PassivePolling] {
+        for fails_at_first in [false, true] {
+            let what = format!("{mode:?}, fails at first: {fails_at_first}");
+            let working = Arc::new(AtomicBool::new(!fails_at_first));
+            let works = working.clone();
+            let server = Server::start(move |asked| {
+                if works.load(Ordering::SeqCst) {
+                    evaluated(asked)
+                } else {
+                    Answer::status(503)
+                }
+            })
+            .await;
+            let policy = ReconnectPolicy { max_delay: millis(20), ..Default::default() };
+            let builder = edge(&server, SERVER_KEY).mode(mode).reconnect_policy(policy);
+            let interval = millis(if fails_at_first { 50 } else { 60_000 });
+            let provider = builder.poll_interval(interval).wait_for_ready(millis(300)).build().unwrap();
+            let mut events = provider.events();
+            provider.clone().initialize(&nobody()).await;
+            let first = events.try_recv();
+            assert_eq!(first == Ok(ProviderEvent::Ready), !fails_at_first, "{what}: {first:?}");
+            assert_eq!(read(&provider, &user("lingling")).await.is_err(), fails_at_first, "{what}");
+
+            let context = provider.repository().context_header();
+            let count = server.count();
+            let started = std::time::Instant::now();
+            provider.clone().initialize(&nobody()).await;
+            assert!(started.elapsed() < millis(200), "{what}: it waited");
+            assert_initialisation_refused(&mut events, &what);
+            assert_eq!(provider.status(), ProviderStatus::Error, "{what}");
+            assert_eq!(provider.repository().context_header(), context, "{what}");
+            if !fails_at_first {
+                tokio::time::sleep(millis(20)).await;
+                assert_eq!(server.count(), count, "{what}: no request");
+            }
+
+            working.store(true, Ordering::SeqCst);
+            provider.clone().initialize(&user("lingling")).await;
+            assert_eq!(events.try_recv(), Ok(ProviderEvent::Ready), "{what}");
+            assert_eq!(provider.status(), ProviderStatus::Ready, "{what}");
+            assert_eq!(read(&provider, &user("lingling")).await.unwrap(), "userkey=lingling", "{what}");
+        }
+    }
+}
+
+/// While nobody is known, it is as the first time.
+#[tokio::test]
+async fn initialising_again_before_the_user_is_known_succeeds() {
+    for mode in [ConnectMode::Streaming, ConnectMode::ActivePolling, ConnectMode::PassivePolling] {
+        for key in [SERVER_KEY, CLIENT_KEY] {
+            let server = Server::start(evaluated).await;
+            let provider = edge(&server, key).mode(mode).poll_interval(millis(60_000)).build().unwrap();
+            for _ in 0..2 {
+                provider.clone().initialize(&nobody()).await;
+                assert_eq!(provider.status(), ProviderStatus::Ready, "{mode:?}, {key}");
+            }
+            assert_eq!(server.count(), 1, "{mode:?}, {key}");
+            // the next to be given is the user
+            provider.clone().initialize(&user("lingling")).await;
+            let expected = if key == SERVER_KEY { "userkey=lingling" } else { "no context" };
+            assert_eq!(provider.repository().feature("dish").unwrap().value, expected, "{mode:?}");
+            assert_eq!(read(&provider, &user("lingling")).await.unwrap(), expected);
+            assert_eq!(server.count(), if key == SERVER_KEY { 2 } else { 1 }, "{mode:?}, {key}");
+            if key == SERVER_KEY {
+                assert_refused(read(&provider, &user("kornnaphat")).await, "another");
+            }
+        }
+    }
 }
 
 #[tokio::test]
