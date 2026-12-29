@@ -112,13 +112,20 @@ impl UpdateResult {
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct FeatureUpdater {
     client: reqwest::Client,
     url: EdgeUrl,
     api_key: String,
     headers: HeaderMap,
     timeout: Duration,
+}
+
+/// Without the URL, API key and headers, as an application's own error can hold it and be logged.
+impl std::fmt::Debug for FeatureUpdater {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FeatureUpdater").field("timeout", &self.timeout).finish_non_exhaustive()
+    }
 }
 
 impl FeatureUpdater {

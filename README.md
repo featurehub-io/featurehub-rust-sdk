@@ -77,10 +77,10 @@ provider's user, and a context with a different one gets an `InvalidContext` err
 with no targeting key is for an anonymous user, so if that happens first, at startup say, the real user is refused
 afterwards. Signing in or out is a change of user too. For another user, close the provider and create a new one.
 
-The same goes for giving the provider to OpenFeature again, such as under another name, once it has a user. OpenFeature
-then initialises it with the global evaluation context. If that has no targeting key, or another user's, the provider
-sends a `ProviderEvent::Error` and makes no request, and its flags still resolve for its own user. Set the user's
-targeting key in the global evaluation context first, or create a new provider.
+You can give the same provider to OpenFeature again, such as under another name. OpenFeature then initialises it with
+the global evaluation context, which need not have a targeting key if the provider is working: it makes no request, and
+its user stays the same. Another user's key is refused with a `ProviderEvent::Error`, and flags still resolve for the
+provider's own user. So is having no key if the provider never became ready but already has a user: give that user's key.
 
 A provider that has been closed cannot be used or initialised again, by anyone: create a new one.
 
@@ -343,6 +343,11 @@ Logging
 -------
 
 It logs with the [`log`](https://docs.rs/log) crate. Set up any logger, such as `env_logger`.
+
+The provider's own messages never have an API key, or a URL's password or query. If you give it an `http_client` of your
+own, you are responsible for what that client logs, and for what an error report or trace can show of it. With reqwest's
+`connection_verbose(true)`, for example, it logs everything sent and received at the `trace` level, including the API key
+and the user's context.
 
 Developing
 ----------

@@ -190,50 +190,226 @@ async fn initialising_for_another_user_fails_and_keeps_the_first() {
     assert_eq!(server.count(), 1);
 }
 
-/// Conformance `another-user-after-restart`: initialising again with no user key, once the user is known.
+/// Conformance `another-user-after-restart`: initialising again with no user key, when the features never came but a
+/// resolution has said who the user is.
 #[tokio::test]
-async fn initialising_again_with_no_user_key_fails_once_the_user_is_known() {
+async fn one_that_failed_is_not_initialised_with_no_user_key_once_the_user_is_known() {
     for mode in [ConnectMode::Streaming, ConnectMode::ActivePolling, ConnectMode::PassivePolling] {
-        for fails_at_first in [false, true] {
-            let what = format!("{mode:?}, fails at first: {fails_at_first}");
-            let working = Arc::new(AtomicBool::new(!fails_at_first));
-            let works = working.clone();
-            let server = Server::start(move |asked| {
-                if works.load(Ordering::SeqCst) {
-                    evaluated(asked)
-                } else {
-                    Answer::status(503)
-                }
-            })
+        let what = format!("{mode:?}");
+        let working = Arc::new(AtomicBool::new(false));
+        let works = working.clone();
+        let server =
+            Server::start(
+                move |asked| {
+                    if works.load(Ordering::SeqCst) {
+                        evaluated(asked)
+                    } else {
+                        Answer::status(503)
+                    }
+                },
+            )
             .await;
-            let policy = ReconnectPolicy { max_delay: millis(20), ..Default::default() };
-            let builder = edge(&server, SERVER_KEY).mode(mode).reconnect_policy(policy);
-            let interval = millis(if fails_at_first { 50 } else { 60_000 });
-            let provider = builder.poll_interval(interval).wait_for_ready(millis(300)).build().unwrap();
+        let policy = ReconnectPolicy { max_delay: millis(20), ..Default::default() };
+        let builder = edge(&server, SERVER_KEY).mode(mode).reconnect_policy(policy);
+        let provider = builder.poll_interval(millis(50)).wait_for_ready(millis(300)).build().unwrap();
+        let mut events = provider.events();
+        provider.clone().initialize(&nobody()).await;
+        assert!(matches!(events.try_recv(), Ok(ProviderEvent::Error { fatal: false, .. })), "{what}");
+        assert!(read(&provider, &user("lingling")).await.is_err(), "{what}");
+
+        let context = provider.repository().context_header();
+        let started = std::time::Instant::now();
+        provider.clone().initialize(&nobody()).await;
+        assert!(started.elapsed() < millis(200), "{what}: it waited");
+        assert_initialisation_refused(&mut events, &what);
+        assert_eq!(provider.status(), ProviderStatus::Error, "{what}");
+        assert_eq!(provider.repository().context_header(), context, "{what}");
+
+        working.store(true, Ordering::SeqCst);
+        provider.clone().initialize(&user("lingling")).await;
+        assert_eq!(events.try_recv(), Ok(ProviderEvent::Ready), "{what}");
+        assert_eq!(provider.status(), ProviderStatus::Ready, "{what}");
+        assert_eq!(read(&provider, &user("lingling")).await.unwrap(), "userkey=lingling", "{what}");
+    }
+}
+
+/// Conformance `already-running`: OpenFeature initialises a provider that is given to it again, under another name say.
+#[tokio::test]
+async fn one_that_is_running_is_initialised_again_with_no_user_key() {
+    for mode in [ConnectMode::Streaming, ConnectMode::ActivePolling, ConnectMode::PassivePolling] {
+        for interval in [millis(0), millis(60_000)] {
+            let what = format!("{mode:?}, {interval:?}");
+            let server = Server::start(evaluated).await;
+            let provider = edge(&server, SERVER_KEY).mode(mode).poll_interval(interval).build().unwrap();
             let mut events = provider.events();
-            provider.clone().initialize(&nobody()).await;
-            let first = events.try_recv();
-            assert_eq!(first == Ok(ProviderEvent::Ready), !fails_at_first, "{what}: {first:?}");
-            assert_eq!(read(&provider, &user("lingling")).await.is_err(), fails_at_first, "{what}");
-
-            let context = provider.repository().context_header();
-            let count = server.count();
-            let started = std::time::Instant::now();
-            provider.clone().initialize(&nobody()).await;
-            assert!(started.elapsed() < millis(200), "{what}: it waited");
-            assert_initialisation_refused(&mut events, &what);
-            assert_eq!(provider.status(), ProviderStatus::Error, "{what}");
-            assert_eq!(provider.repository().context_header(), context, "{what}");
-            if !fails_at_first {
-                tokio::time::sleep(millis(20)).await;
-                assert_eq!(server.count(), count, "{what}: no request");
-            }
-
-            working.store(true, Ordering::SeqCst);
             provider.clone().initialize(&user("lingling")).await;
             assert_eq!(events.try_recv(), Ok(ProviderEvent::Ready), "{what}");
-            assert_eq!(provider.status(), ProviderStatus::Ready, "{what}");
+            let running = async |what: &str| {
+                assert_eq!(provider.status(), ProviderStatus::Ready, "{what}");
+                assert_eq!(read(&provider, &user("lingling")).await.unwrap(), "userkey=lingling", "{what}");
+                assert_refused(read(&provider, &user("kornnaphat")).await, what);
+                assert_eq!(server.count(), 1, "{what}");
+            };
+            provider.clone().initialize(&nobody()).await;
+            running(&what).await;
+            assert!(events.try_recv().is_err(), "{what}: nothing has happened");
+
+            provider.clone().initialize(&user("kornnaphat")).await;
+            assert_initialisation_refused(&mut events, &what);
+            assert_eq!(provider.status(), ProviderStatus::Error, "{what}");
             assert_eq!(read(&provider, &user("lingling")).await.unwrap(), "userkey=lingling", "{what}");
+            provider.clone().initialize(&nobody()).await;
+            assert_eq!(events.try_recv(), Ok(ProviderEvent::Ready), "{what}");
+            running(&what).await;
+        }
+    }
+}
+
+/// It is running though a request for the user's changed context has failed: it does not ask again, nor wait.
+#[tokio::test]
+async fn one_that_awaits_a_changed_context_is_still_running() {
+    let server =
+        Server::start(|asked| if asked.number == 1 { evaluated(asked) } else { Answer::status(503) }).await;
+    let provider = edge(&server, SERVER_KEY).poll_interval(millis(0)).build().unwrap();
+    let mut events = provider.events();
+    provider.clone().initialize(&user("lingling")).await;
+    assert!(read(&provider, &user("lingling").with_custom_field("plan", "paid")).await.is_err());
+    provider.clone().initialize(&nobody()).await;
+    assert_eq!((events.try_recv(), server.count()), (Ok(ProviderEvent::Ready), 2));
+    assert!(events.try_recv().is_err());
+}
+
+/// A poll that is not needed would only be seen once the interval has passed.
+#[tokio::test]
+async fn one_that_is_running_asks_for_nothing_until_a_flag_is_read() {
+    let paid = user("lingling").with_custom_field("plan", "paid");
+    for stale in [false, true] {
+        let server =
+            Server::start(move |asked| evaluated(asked).with_status(if stale { 236 } else { 200 })).await;
+        let builder = edge(&server, SERVER_KEY).mode(ConnectMode::PassivePolling).poll_interval(millis(50));
+        let provider = builder.build().unwrap();
+        provider.clone().initialize(&user("lingling")).await;
+        let mut events = provider.events();
+        tokio::time::sleep(millis(80)).await;
+        let status = provider.status();
+        assert_eq!(status, if stale { ProviderStatus::STALE } else { ProviderStatus::Ready });
+        for context in [nobody(), user("lingling"), paid.clone()] {
+            provider.clone().initialize(&context).await;
+            assert_eq!(provider.status(), status, "{context:?}");
+            assert!(events.try_recv().is_err(), "{context:?}");
+        }
+        provider.clone().initialize(&user("kornnaphat")).await;
+        assert_initialisation_refused(&mut events, "another");
+        tokio::time::sleep(millis(20)).await;
+        assert_eq!(server.count(), 1, "stale: {stale}");
+        if stale {
+            assert_eq!(read(&provider, &user("lingling")).await.unwrap(), "userkey=lingling");
+        } else {
+            assert_eq!(read(&provider, &paid).await.unwrap(), "plan=paid,userkey=lingling");
+            let asked = server.asked();
+            assert_eq!(asked.last().unwrap().header("x-featurehub"), Some("plan=paid,userkey=lingling"));
+        }
+    }
+}
+
+/// An anonymous user has no key to give: attributes given without one are their new ones, and none at all say nothing.
+#[tokio::test]
+async fn an_anonymous_users_new_attributes_are_used() {
+    let plan = |plan: &str| nobody().with_custom_field("plan", plan);
+    for mode in [ConnectMode::ActivePolling, ConnectMode::PassivePolling] {
+        for (given, expected) in [(plan("paid"), "plan=paid"), (nobody(), "plan=free")] {
+            for set in [true, false] {
+                let what = format!("{mode:?}, {expected}, set: {set}");
+                let server = Server::start(evaluated).await;
+                let builder = edge(&server, SERVER_KEY).mode(mode).poll_interval(millis(60_000));
+                let provider = builder.build().unwrap();
+                if set {
+                    provider.set_context(&plan("free")).await.unwrap();
+                } else {
+                    assert!(read(&provider, &plan("free")).await.is_err(), "{what}");
+                }
+                provider.clone().initialize(&given).await;
+                assert_eq!(provider.status(), ProviderStatus::Ready, "{what}");
+                assert_eq!(provider.repository().feature("dish").unwrap().value, expected, "{what}");
+                let asked = server.asked();
+                assert_eq!(asked.len(), if set && expected == "plan=paid" { 2 } else { 1 }, "{what}");
+                assert_eq!(asked.last().unwrap().header("x-featurehub"), Some(expected), "{what}");
+                assert_refused(read(&provider, &user("lingling")).await, &what);
+            }
+        }
+    }
+}
+
+/// Conformance `user-known-before-initialisation`: here the application makes the user known with `set_context`, or by
+/// resolving a flag.
+#[tokio::test]
+async fn a_user_known_before_initialisation_is_the_providers() {
+    let plan = |plan: &str| user("lingling").with_custom_field("plan", plan);
+    for mode in [ConnectMode::ActivePolling, ConnectMode::PassivePolling] {
+        for interval in [millis(0), millis(60_000)] {
+            for set in [true, false] {
+                let what = format!("{mode:?}, {interval:?}, set: {set}");
+                let server = Server::start(evaluated).await;
+                let provider = edge(&server, SERVER_KEY).mode(mode).poll_interval(interval).build().unwrap();
+                if set {
+                    provider.set_context(&plan("free")).await.unwrap();
+                } else {
+                    let early = read(&provider, &plan("free")).await.unwrap_err();
+                    assert_eq!(early.code, EvaluationErrorCode::ProviderNotReady, "{what}");
+                }
+                provider.clone().initialize(&nobody()).await;
+                assert_eq!(provider.status(), ProviderStatus::Ready, "{what}");
+                assert_eq!(read(&provider, &plan("free")).await.unwrap(), "plan=free,userkey=lingling");
+                assert_refused(read(&provider, &user("kornnaphat")).await, &what);
+                assert_refused(read(&provider, &nobody()).await, &what);
+                let asked = server.asked();
+                let headers: Vec<_> = asked.iter().map(|asked| asked.header("x-featurehub")).collect();
+                assert_eq!(headers, [Some("plan=free,userkey=lingling")], "{what}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn features_for_the_context_known_before_are_not_the_initial_contexts() {
+    let plan = |plan: &str| user("lingling").with_custom_field("plan", plan);
+    for mode in [ConnectMode::Streaming, ConnectMode::ActivePolling, ConnectMode::PassivePolling] {
+        for status in [200, 503, 236] {
+            let what = format!("{mode:?}, {status}");
+            // 236: the environment became stale with the features for free, so there are none for paid
+            let server = Server::start(move |asked| match asked.header("x-featurehub") {
+                Some(header) if header.contains("paid") && status == 503 => Answer::status(503),
+                _ if status == 236 && asked.path == "/features" => evaluated(asked).with_status(236),
+                _ => evaluated(asked),
+            })
+            .await;
+            if mode == ConnectMode::Streaming && status == 236 {
+                continue;
+            }
+            let builder = edge(&server, SERVER_KEY).mode(mode).poll_interval(millis(60_000));
+            let provider = builder.wait_for_ready(millis(300)).build().unwrap();
+            let mut events = provider.events();
+            if mode == ConnectMode::Streaming {
+                // a stream makes no request before it is started, so these are from elsewhere
+                assert!(provider.set_context(&plan("free")).await.is_err());
+                let dish = FeatureState::new("1", "dish", 1, FeatureType::String).with_value("for free");
+                provider.repository().receiver().set_features(vec![dish]);
+            } else {
+                provider.set_context(&plan("free")).await.unwrap();
+            }
+            provider.clone().initialize(&plan("paid")).await;
+            let event = events.try_recv();
+            let value = read(&provider, &plan("paid")).await;
+            if status == 200 {
+                assert_eq!(event, Ok(ProviderEvent::Ready), "{what}");
+                assert_eq!(provider.status(), ProviderStatus::Ready, "{what}");
+                assert_eq!(value.unwrap(), "plan=paid,userkey=lingling", "{what}");
+            } else {
+                assert!(matches!(event, Ok(ProviderEvent::Error { .. })), "{what}: {event:?}");
+                assert!(events.try_recv().is_err(), "{what}: it is not ready");
+                assert_eq!(provider.status(), ProviderStatus::Error, "{what}");
+                assert_eq!(value.unwrap_err().code, EvaluationErrorCode::ProviderNotReady, "{what}");
+            }
         }
     }
 }
