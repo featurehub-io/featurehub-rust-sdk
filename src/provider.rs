@@ -82,7 +82,8 @@ impl Events {
         if !emitted.initialised {
             return;
         }
-        if status.has_features && !emitted.ready && !emitted.fatal {
+        // features held for an earlier context do not make it ready
+        if status.has_features && !status.awaiting_context && !emitted.ready && !emitted.fatal {
             emitted.ready = true;
             emitted.refused = false;
             self.send(ProviderEvent::Ready);
@@ -388,7 +389,15 @@ impl FeatureHubProvider {
     /// A source that is sent the context is for one user (`one_user`): the first there is. Anybody else is refused.
     fn check_user(&self, context: &FeatureContext) -> EvaluationResult<()> {
         let mut user = self.0.user.lock().unwrap_or_else(PoisonError::into_inner);
-        if *user.get_or_insert_with(|| context.user()) == context.user() {
+        if user.is_none() {
+            *user = Some(context.user());
+            if !self.0.started.load(Ordering::SeqCst) {
+                // under the lock, so that where the user is known, the first request is never for nobody
+                let wire = context.wire();
+                self.repository().start_context(&header_of(&wire), wire);
+            }
+        }
+        if *user == Some(context.user()) {
             return Ok(());
         }
         // neither key is in the message, as it may be logged
@@ -404,10 +413,18 @@ impl FeatureHubProvider {
         let context = sends_context.then(|| FeatureContext::from_open_feature(context)).and_then(|context| {
             context.inspect_err(|error| log::warn!("the global evaluation context is not used: {error}")).ok()
         });
-        let nobody_yet = self.0.user.lock().unwrap_or_else(PoisonError::into_inner).is_none();
+        let named = context.as_ref().is_some_and(|context| context.user().is_some());
+        let known = self.0.user.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let nobody_yet = known.is_none();
+        // whether an initialisation has ended before, and whether the provider has worked
+        let (ended, running) = {
+            let emitted = self.0.events.emitted();
+            (emitted.initialised, emitted.ready)
+        };
         if let Some(context) = &context {
-            // with no key, it is not known yet whose it is, unless this is not the first time (`no_user_key`)
-            if context.user().is_some() || (!nobody_yet && self.0.started.load(Ordering::SeqCst)) {
+            // with no key, it is not known yet whose it is, or it is OpenFeature's global one: that is accepted, other
+            // than after a failure (`one_user_enforced.afterwards.no_user_key`, `already_running`)
+            if named || (!nobody_yet && ended && !running) {
                 if let Err(error) = self.check_user(context) {
                     return self.refuse_initialisation(false, error.message.unwrap_or_default());
                 }
@@ -415,10 +432,30 @@ impl FeatureHubProvider {
         }
         self.accept_initialisation();
         let _initialising = Initialising(self);
+        if running && !(named && nobody_yet) {
+            return;
+        }
+        // an anonymous user has no key to give, but attributes are their new ones (`known_before_initialisation`)
+        let own = named || (known == Some(None) && context.as_ref().is_some_and(|c| !c.wire().is_empty()));
+        let given = context.as_ref().filter(|_| own).map(|context| header_of(&context.wire()));
+        let mut late_change = false;
         if !self.0.started.swap(true, Ordering::SeqCst) {
-            if let Some(context) = context {
+            if let Some(context) = &context {
                 let wire = context.wire();
-                repository.start_context(&header_of(&wire), wire);
+                let header = header_of(&wire);
+                if !own {
+                    let user = self.0.user.lock().unwrap_or_else(PoisonError::into_inner);
+                    if user.is_none() {
+                        repository.start_context(&header, wire);
+                    }
+                } else if !nobody_yet {
+                    // any features held are for the context the user had before. A change on its way comes first: it
+                    // may be waiting for the connection
+                    match self.0.turn.try_lock() {
+                        Ok(_turn) => _ = repository.change_context(&header, wire),
+                        Err(_) => late_change = true,
+                    }
+                }
             }
             self.0.context_known.store(true, Ordering::SeqCst);
             if let Err(error) = self.start(deadline).await {
@@ -426,19 +463,17 @@ impl FeatureHubProvider {
                     std::panic::resume_unwind(error.into_panic()); // a store's own, which the application is to see
                 }
             }
-        } else {
-            // the connection is as it was: only what it did not know, or no longer does by itself, is asked for
-            let ended = self.0.events.emitted().initialised;
-            match (context.filter(|context| nobody_yet && context.user().is_some()), polling) {
-                (Some(context), _) => {
-                    // what is below says whether they came
-                    let _ = self.await_context(&context, deadline, ended).await;
-                }
-                (None, Some(polling)) if ended && polling.asks_once() && !repository.status().fetched => {
-                    polling.start().await;
-                }
-                _ => {}
+        } else if own {
+            late_change = true;
+        } else if let Some(polling) = polling.as_ref().filter(|polling| ended && polling.asks_once()) {
+            if !repository.status().fetched {
+                polling.start().await;
             }
+        }
+
+        if let Some(context) = context.filter(|_| late_change) {
+            // what is below says whether they came
+            let _ = self.await_context(&context, deadline, ended).await;
         }
 
         let mut status = repository.watch();
@@ -449,9 +484,16 @@ impl FeatureHubProvider {
         let polling = polling.as_deref();
         let late = tokio::select! {
             biased;
-            in_time = timeout_at(deadline, status.wait_for(settled)) => match in_time {
-                Ok(_) => None,
-                Err(_) => {
+            // what it gives holds a lock that the repository waits for: it is dropped before the repository is asked
+            in_time = async { timeout_at(deadline, status.wait_for(settled)).await.is_ok() } => match in_time {
+                true => {
+                    let status = repository.status();
+                    let kept = given.is_some_and(|given| repository.view_for(&given).is_none())
+                        && status.readiness != Readiness::Failed
+                        && status.stopped();
+                    kept.then(|| "FeatureHub has stopped sending features, and those held are for another context".into())
+                }
+                false => {
                     Some(format!("FeatureHub did not become ready within {:?}", self.0.config.wait_for_ready))
                 }
             },
@@ -489,8 +531,13 @@ impl FeatureHubProvider {
     /// After one that was refused, what the provider has come to is emitted again.
     fn accept_initialisation(&self) {
         let mut emitted = self.0.events.emitted();
-        if emitted.refused && !emitted.closed {
-            *emitted = Emitted { initialised: emitted.initialised, ..Default::default() };
+        if emitted.closed || !std::mem::take(&mut emitted.refused) {
+            return;
+        }
+        emitted.fatal = false;
+        if emitted.ready {
+            self.0.events.send(ProviderEvent::Ready);
+            emitted.stale = false;
         }
     }
 
@@ -691,9 +738,9 @@ impl FeatureProvider for FeatureHubProvider {
     }
 
     fn status(&self) -> ProviderStatus {
-        let (initialised, refused) = {
+        let (initialised, refused, ready) = {
             let emitted = self.0.events.emitted();
-            (emitted.initialised, emitted.refused)
+            (emitted.initialised, emitted.refused, emitted.ready)
         };
         if refused {
             return ProviderStatus::Error;
@@ -702,7 +749,7 @@ impl FeatureProvider for FeatureHubProvider {
             return ProviderStatus::NotReady;
         }
         let status = self.repository().status();
-        if !status.has_features {
+        if !status.has_features || (status.awaiting_context && !ready) {
             ProviderStatus::Error
         } else if status.stopped() {
             ProviderStatus::STALE

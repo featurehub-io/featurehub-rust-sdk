@@ -187,6 +187,7 @@ async fn nothing_logged_or_reported_has_a_secret() {
         let update = async {
             match FeatureUpdater::new(&url(""), api_key) {
                 Ok(updater) => {
+                    hear(format!("{updater:?} {updater:#?}")); // as in an application's own error that holds it
                     hear(format!("{:?}", updater.update("dish", &FeatureUpdate::value("tofu")).await))
                 }
                 Err(error) => hear(format!("{error} {error:?}")),
