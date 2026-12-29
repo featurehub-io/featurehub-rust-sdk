@@ -657,6 +657,26 @@ impl FeatureHubProvider {
         }
     }
 
+    /// Whether [`await_context`](Self::await_context) is going to ask for this context's features. With none held yet a
+    /// resolution does not wait for them, so passive polling that is due is given the context to ask with.
+    fn is_changing(&self, context: &FeatureContext) -> bool {
+        let repository = self.repository();
+        let wire = context.wire();
+        let header = header_of(&wire);
+        if repository.context().header == header {
+            return false;
+        }
+        if repository.status().has_features {
+            return true;
+        }
+        if self.0.config.polling.as_ref().is_some_and(|polling| polling.is_due()) {
+            if let Ok(_turn) = self.0.turn.try_lock() {
+                repository.change_context(&header, wire);
+            }
+        }
+        false
+    }
+
     async fn resolve<T: Kind>(
         &self,
         key: &str,
@@ -674,7 +694,12 @@ impl FeatureHubProvider {
         }
         // before then, it would be for nobody (`first_request`)
         let may_ask = !*sends_context || self.0.context_known.load(Ordering::SeqCst);
-        if let (Some(transport), true) = (transport, may_ask) {
+        let changing = match &context {
+            Ok(context) if *sends_context && may_ask => self.is_changing(context),
+            _ => false,
+        };
+        // a change of context is a request already: one for the context before it would be wasted
+        if let (Some(transport), true, false) = (transport, may_ask, changing) {
             let _ = self.unless_closed(timeout_at(deadline, transport.refresh_if_stale())).await?;
         }
 

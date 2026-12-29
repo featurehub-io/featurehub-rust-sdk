@@ -306,8 +306,93 @@ async fn one_that_is_running_asks_for_nothing_until_a_flag_is_read() {
             assert_eq!(read(&provider, &user("lingling")).await.unwrap(), "userkey=lingling");
         } else {
             assert_eq!(read(&provider, &paid).await.unwrap(), "plan=paid,userkey=lingling");
+            tokio::time::sleep(millis(20)).await; // a second request would be made in the background
             let asked = server.asked();
-            assert_eq!(asked.last().unwrap().header("x-featurehub"), Some("plan=paid,userkey=lingling"));
+            assert_eq!(asked.len(), 2, "one for the changed plan, though the interval has passed too");
+            assert_eq!(asked[1].header("x-featurehub"), Some("plan=paid,userkey=lingling"));
+        }
+    }
+}
+
+/// The first request failed, so there are no features yet: the one that is due is for the changed plan.
+#[tokio::test]
+async fn a_plan_changed_after_a_failure_is_asked_for_once() {
+    let server =
+        Server::start(|asked| if asked.number == 1 { Answer::status(503) } else { evaluated(asked) }).await;
+    let builder = edge(&server, SERVER_KEY).mode(ConnectMode::PassivePolling).poll_interval(millis(300));
+    let provider = builder.wait_for_ready(millis(100)).build().unwrap();
+    provider.clone().initialize(&user("lingling")).await;
+    let paid = user("lingling").with_custom_field("plan", "paid");
+    assert_eq!(read(&provider, &paid).await.unwrap_err().code, EvaluationErrorCode::ProviderNotReady);
+    assert_eq!(server.count(), 1, "the interval has not passed");
+    tokio::time::sleep(millis(350)).await;
+    assert_eq!(read(&provider, &paid).await.unwrap(), "plan=paid,userkey=lingling");
+    tokio::time::sleep(millis(20)).await;
+    let asked = server.asked();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[1].header("x-featurehub"), Some("plan=paid,userkey=lingling"));
+}
+
+/// One whose features arrived only after its initialisation had timed out is running too.
+#[tokio::test]
+async fn one_whose_features_came_late_is_running() {
+    for key in [SERVER_KEY, CLIENT_KEY] {
+        for mode in [ConnectMode::Streaming, ConnectMode::ActivePolling, ConnectMode::PassivePolling] {
+            let what = format!("{key}, {mode:?}");
+            let server = Server::start(|asked| evaluated(asked).after(millis(150))).await;
+            let builder = edge(&server, key).mode(mode).poll_interval(millis(60_000));
+            let provider = builder.wait_for_ready(millis(30)).build().unwrap();
+            let mut events = provider.events();
+            provider.clone().initialize(&user("lingling")).await;
+            assert!(matches!(events.try_recv(), Ok(ProviderEvent::Error { fatal: false, .. })), "{what}");
+            eventually(&what, || provider.status() == ProviderStatus::Ready).await;
+            assert_eq!(events.try_recv(), Ok(ProviderEvent::Ready), "{what}");
+            for context in [nobody(), user("lingling"), user("lingling").with_custom_field("plan", "paid")] {
+                provider.clone().initialize(&context).await;
+                assert_eq!(provider.status(), ProviderStatus::Ready, "{what}, {context:?}");
+                assert!(events.try_recv().is_err(), "{what}, {context:?}");
+            }
+            if key == SERVER_KEY {
+                provider.clone().initialize(&user("kornnaphat")).await;
+                assert_initialisation_refused(&mut events, &what);
+            }
+            assert!(read(&provider, &user("lingling")).await.is_ok(), "{what}");
+            tokio::time::sleep(millis(20)).await;
+            assert_eq!(server.count(), 1, "{what}");
+        }
+    }
+}
+
+/// With a client-evaluated key no context makes a request, and the connection is kept.
+#[tokio::test]
+async fn one_that_is_running_with_a_client_evaluated_key_asks_for_nothing() {
+    let paid = user("lingling").with_custom_field("plan", "paid");
+    for mode in [ConnectMode::Streaming, ConnectMode::ActivePolling, ConnectMode::PassivePolling] {
+        for interval in [millis(0), millis(60_000), millis(50)] {
+            if mode == ConnectMode::ActivePolling && interval == millis(50) {
+                continue; // it asks by itself
+            }
+            let what = format!("{mode:?}, {interval:?}");
+            let server = Server::start(evaluated).await;
+            let provider = edge(&server, CLIENT_KEY).mode(mode).poll_interval(interval).build().unwrap();
+            provider.clone().initialize(&user("lingling")).await;
+            let mut events = provider.events();
+            tokio::time::sleep(millis(80)).await;
+            for closed in [false, true] {
+                if closed {
+                    provider.transport().unwrap().close(); // the connection alone
+                }
+                for context in [nobody(), user("lingling"), user("kornnaphat"), paid.clone()] {
+                    provider.clone().initialize(&context).await;
+                    assert!(
+                        !matches!(events.try_recv(), Ok(ProviderEvent::Error { .. })),
+                        "{what}, {context:?}"
+                    );
+                }
+                tokio::time::sleep(millis(20)).await;
+                assert_eq!(server.count(), 1, "{what}, closed: {closed}");
+            }
+            assert_eq!(read(&provider, &paid).await.unwrap(), "no context", "{what}");
         }
     }
 }
