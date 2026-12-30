@@ -640,3 +640,44 @@ async fn a_resolution_that_is_not_ready_says_who_the_user_is() {
             .all(|asked| { asked.header("x-featurehub").is_none_or(|header| header == "userkey=lingling") }));
     }
 }
+
+/// Conformance `passive-read-as-a-request-ends`: a flag read as the answer is applied does not ask again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn flags_read_while_a_passive_request_ends_do_not_ask_again() {
+    for interval in [millis(0), millis(60_000)] {
+        for _ in 0..10 {
+            let server = Server::start(|asked| evaluated(asked).after(millis(10))).await;
+            let builder = edge(&server, SERVER_KEY).mode(ConnectMode::PassivePolling).poll_interval(interval);
+            let provider = builder.build().unwrap();
+            for (plan, requests) in [("free", 1), ("paid", 2)] {
+                let context = user("lingling").with_custom_field("plan", plan);
+                let expected = format!("plan={plan},userkey=lingling");
+                let readers: Vec<_> = (0..3)
+                    .map(|_| {
+                        let (provider, context, expected) =
+                            (provider.clone(), context.clone(), expected.clone());
+                        tokio::spawn(async move {
+                            let until = std::time::Instant::now() + millis(40);
+                            let mut last = None;
+                            while std::time::Instant::now() < until {
+                                last = read(&provider, &context).await.ok();
+                                tokio::task::yield_now().await;
+                            }
+                            assert_eq!(last, Some(expected));
+                        })
+                    })
+                    .collect();
+                provider.clone().initialize(&context).await;
+                for reader in readers {
+                    reader.await.unwrap();
+                }
+                let sent: Vec<_> = server
+                    .asked()
+                    .iter()
+                    .map(|asked| asked.header("x-featurehub").map(String::from))
+                    .collect();
+                assert_eq!(sent.len(), requests, "{interval:?}: {sent:?}");
+            }
+        }
+    }
+}

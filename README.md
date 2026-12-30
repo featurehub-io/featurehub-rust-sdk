@@ -51,8 +51,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 `set_provider` waits up to 10 seconds (`wait_for_ready`) for features. OpenFeature's Rust SDK does not return an error
-if they do not arrive: check `provider.repository().readiness()`, or listen to [events](#events). The provider keeps
-trying in the background unless FeatureHub rejected it.
+if they do not arrive: check `provider.repository().readiness()`, or listen to [events](#events). There are features to
+use when it is `Readiness::Ready` or `Readiness::Stale`. The provider keeps trying in the background unless FeatureHub
+rejected it.
 
 The provider can be cloned, and its clones share one connection. Keep one, as above, for what OpenFeature's Rust SDK
 has no API for yet: events, tracking and closing.
@@ -208,7 +209,8 @@ tokio::spawn(async move {
 environment. Flags still resolve, from the last features. A lost connection that is being restored is not an event.
 
 `provider.repository()` gives the features held and the state of the connection, and `subscribe` on it follows them in
-more detail.
+more detail. Its `Readiness::Stale` means that there are features to use, though they may not be current. A subscriber can
+be told `Stale` without being told `Ready` first, so code that waits for the first features must go on for either.
 
 Local values
 ------------
