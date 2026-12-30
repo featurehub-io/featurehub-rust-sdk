@@ -177,7 +177,9 @@ async fn nothing_logged_or_reported_has_a_secret() {
         hosts.push(format!("http:/{USER}:{PASSWORD}@{host}"));
         hosts.push(format!("http:{USER}:{PASSWORD}@{host}"));
         // a password with a / in it: the user is read as the host, and the rest is the path
-        hosts.push(format!("http://{host}/{PASSWORD}@edge.example.com"));
+        for end in ["@", "?kwong@", "#kwong@", "%40"] {
+            hosts.push(format!("http://{host}/{PASSWORD}{end}edge.example.com"));
+        }
     }
     let api_key = format!("default/isaan/{KEY}");
     let api_key = api_key.as_str();
@@ -218,6 +220,8 @@ async fn nothing_logged_or_reported_has_a_secret() {
         format!("{USER}:{PASSWORD}@edge.example.com"),
         format!("{USER}:{PASSWORD}@edge.example.com/path?token={QUERY}"),
         format!("//{USER}:{PASSWORD}@edge.example.com"),
+        format!("//{PASSWORD}/path"),
+        format!("{USER}://{PASSWORD}/path"),
         format!("{USER}:{PASSWORD}/path"),
         format!("{USER}:{PASSWORD}"),
         format!("http://{USER}:{PASSWORD}/path?token={QUERY}"), // the password is read as the port
