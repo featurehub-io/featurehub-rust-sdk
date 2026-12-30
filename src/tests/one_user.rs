@@ -293,9 +293,12 @@ async fn one_that_is_running_asks_for_nothing_until_a_flag_is_read() {
         tokio::time::sleep(millis(80)).await;
         let status = provider.status();
         assert_eq!(status, if stale { ProviderStatus::STALE } else { ProviderStatus::Ready });
-        for context in [nobody(), user("lingling"), paid.clone()] {
+        let nobodys = nobody().with_custom_field("plan", "paid");
+        for context in [nobody(), nobodys, user("lingling"), paid.clone()] {
             provider.clone().initialize(&context).await;
             assert_eq!(provider.status(), status, "{context:?}");
+            let sent = provider.repository().context_header();
+            assert_eq!(sent.as_deref(), Some("userkey=lingling"), "{context:?}");
             assert!(events.try_recv().is_err(), "{context:?}");
         }
         provider.clone().initialize(&user("kornnaphat")).await;
@@ -442,7 +445,10 @@ async fn a_user_known_before_initialisation_is_the_providers() {
                     let early = read(&provider, &plan("free")).await.unwrap_err();
                     assert_eq!(early.code, EvaluationErrorCode::ProviderNotReady, "{what}");
                 }
-                provider.clone().initialize(&nobody()).await;
+                // attributes with no user key are not this user's
+                let given =
+                    if interval.is_zero() { nobody().with_custom_field("plan", "paid") } else { nobody() };
+                provider.clone().initialize(&given).await;
                 assert_eq!(provider.status(), ProviderStatus::Ready, "{what}");
                 assert_eq!(read(&provider, &plan("free")).await.unwrap(), "plan=free,userkey=lingling");
                 assert_refused(read(&provider, &user("kornnaphat")).await, &what);
