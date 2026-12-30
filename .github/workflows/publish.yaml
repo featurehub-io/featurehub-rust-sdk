@@ -1,0 +1,97 @@
+name: publish
+
+# Publishes a release to crates.io, and makes its GitHub release. To release:
+#
+#   1. set the version in Cargo.toml, run `cargo check` so that Cargo.lock has it too, and give the version a section in
+#      CHANGELOG.md, in a pull request
+#   2. once that is merged, tag main with the version and a v in front, and push the tag:
+#      git tag v0.2.0 && git push origin v0.2.0
+#
+# A version on crates.io can never be changed or uploaded again, only yanked. If a job fails, run the failed jobs again.
+#
+# Setup (once):
+#   * crates.io only trusts a workflow for a crate that is already there, so an owner publishes the first version
+#     themselves, with `cargo publish` and their own API token, and does not push a tag for it
+#   * then, in the crate's settings on crates.io, Trusted Publishing: add GitHub, with this repository, the workflow
+#     `publish.yaml` and the environment `crates-io`
+#   * here, Settings -> Environments -> `crates-io`: tick "Required reviewers" and add the fh-core-committers team, so that
+#     nobody can publish alone by pushing a tag. Without it GitHub makes the environment itself, with no reviewers
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+# never two at once, and never stopped halfway
+concurrency:
+  group: publish
+
+jobs:
+  version:
+    name: check the tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # to see whether main has the commit
+      - name: The tag must be the version in Cargo.toml, and in the changelog
+        run: .github/release-notes.sh "$GITHUB_REF_NAME"
+      - name: The commit must be on main
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_REF_NAME is not on main, so nothing is published"
+            exit 1
+          fi
+
+  test:
+    needs: version
+    uses: ./.github/workflows/unit-tests.yaml
+
+  publish:
+    name: publish to crates.io
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: crates-io
+      url: https://crates.io/crates/featurehub-openfeature
+    permissions:
+      contents: read
+      id-token: write # to get a short-lived token from crates.io, in place of a secret
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      # built before there is a token, so that no dependency's build script can read it
+      - name: Package, and build what was packaged
+        run: cargo package --locked
+      - name: Log in to crates.io
+        id: login
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish
+        run: cargo publish --locked --no-verify
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.login.outputs.token }}
+
+  release:
+    name: make the GitHub release
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Make the release, with the version's section of the changelog
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          .github/release-notes.sh "$GITHUB_REF_NAME" > notes.md
+          prerelease=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then prerelease=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md "${prerelease[@]}"
