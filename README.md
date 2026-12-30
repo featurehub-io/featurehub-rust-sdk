@@ -379,6 +379,10 @@ Only use an environment made for testing: they change its `FEATURE_TITLE_TO_UPPE
 `FEATURE_NUMBER` and `FEATURE_JSON` features. The API key's service account needs permission to change values, lock
 and unlock. The [e2e-tests workflow](.github/workflows/e2e-tests.yaml) sets all of this up for each pull request.
 
+To release a version, set it in `Cargo.toml` and `Cargo.lock`, add it to the [changelog](CHANGELOG.md), and push a tag
+such as `v0.2.0` once that is on `main`. The [publish workflow](.github/workflows/publish.yaml) uploads it to crates.io,
+and says what has to be set up first.
+
 License
 -------
 

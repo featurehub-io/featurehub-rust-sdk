@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_call: # publish.yaml runs them before it publishes
 
 permissions:
   contents: read
@@ -38,6 +39,8 @@ jobs:
         run: cargo doc --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings
+      - name: Package, as crates.io would get it
+        run: cargo package --locked
 
   minimum-rust:
     runs-on: ubuntu-latest
