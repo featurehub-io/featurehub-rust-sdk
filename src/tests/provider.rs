@@ -1,6 +1,6 @@
 //! The provider: through OpenFeature's client, one context at a time, stores, custom transports and tracking.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1310,4 +1310,40 @@ async fn updates_are_put_to_edge_once_each() {
     let nowhere =
         FeatureUpdater::new("http://127.0.0.1:1", CLIENT_KEY).unwrap().update("tofu", &value(json!(1))).await;
     assert!(matches!((nowhere.outcome, nowhere.status), (UpdateOutcome::Failed(_), None)));
+}
+
+/// Conformance `listeners-still-true`: those after a listener that changed something are not told what no longer is so.
+#[test]
+fn a_listener_is_only_told_of_readiness_that_is_still_so() {
+    let features = || crate::repository::decode_features(&json!([string("dish", 1, "tofu")])).unwrap();
+    for again in [false, true] {
+        let repository = Arc::new(crate::FeatureRepository::new());
+        let told: [Arc<Mutex<Vec<Readiness>>>; 2] = Default::default();
+        let subscriptions: Vec<_> = told
+            .iter()
+            .enumerate()
+            .map(|(number, told)| {
+                let (told, weak) = (told.clone(), Arc::downgrade(&repository));
+                let changed = AtomicBool::new(false);
+                repository.subscribe(move |event| {
+                    let RepositoryEvent::Readiness(readiness) = event else { return };
+                    told.lock().unwrap().push(*readiness);
+                    if number == 0 && !changed.swap(true, Ordering::SeqCst) {
+                        let repository = weak.upgrade().unwrap();
+                        if again {
+                            repository.change_context("plan=paid", Default::default());
+                            repository.set_features(features(), Source::FeatureHub);
+                        } else {
+                            repository.mark_environment_stale();
+                        }
+                    }
+                })
+            })
+            .collect();
+        repository.set_features(features(), Source::FeatureHub);
+        drop(subscriptions);
+        let [first, second] = told.map(|told| told.lock().unwrap().clone());
+        let last = if again { Readiness::Ready } else { Readiness::Stale };
+        assert_eq!((first, second), (vec![Readiness::Ready, last], vec![last]), "again: {again}");
+    }
 }

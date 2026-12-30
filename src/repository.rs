@@ -16,7 +16,8 @@ pub enum Readiness {
     NotReady,
     /// Features are held, and are current.
     Ready,
-    /// Features are held, but may not be current.
+    /// Features are held, and can be used, but may not be current. Code that waits for the first features must go on for
+    /// this as well as for `Ready`.
     Stale,
     /// The connection was rejected before any features arrived. Final.
     Failed,
@@ -35,7 +36,9 @@ pub enum Source {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum RepositoryEvent {
-    /// Readiness changed.
+    /// Readiness changed. A listener is told only if it has not changed again by the listener's turn: it is told of the
+    /// last change instead. So it can be told `Stale` without being told `Ready` first: both mean that there are features
+    /// to use.
     Readiness(Readiness),
     /// The connection has permanently failed: no more features will arrive.
     ConnectionFailed,
@@ -117,6 +120,9 @@ struct State {
     next_listener: u64,
     /// Events not delivered yet, each with the listeners there were when it happened.
     queue: VecDeque<(Vec<Listener>, RepositoryEvent)>,
+    /// How many changes of readiness have been queued, and how many of those have been taken from the queue: the one
+    /// being delivered is still true if they are the same.
+    readiness_changes: (u64, u64),
     delivering: bool,
 }
 
@@ -163,6 +169,7 @@ impl FeatureRepository {
                 listeners: Vec::new(),
                 next_listener: 0,
                 queue: VecDeque::new(),
+                readiness_changes: (0, 0),
                 delivering: false,
             }),
             status: watch::Sender::new(status),
@@ -273,6 +280,7 @@ impl FeatureRepository {
         let status = state.status;
         self.status.send_if_modified(|current| std::mem::replace(current, status) != status);
         for event in events {
+            state.readiness_changes.0 += u64::from(matches!(event, RepositoryEvent::Readiness(_)));
             let listeners = state.listeners.iter().map(|(_, listener)| listener.clone()).collect();
             state.queue.push_back((listeners, event));
         }
@@ -281,8 +289,15 @@ impl FeatureRepository {
         }
         state.delivering = true;
         while let Some((listeners, event)) = state.queue.pop_front() {
+            let is_readiness = matches!(event, RepositoryEvent::Readiness(_));
+            state.readiness_changes.1 += u64::from(is_readiness);
             drop(state);
             for listener in listeners {
+                // another listener, or another thread, may have changed it meanwhile
+                let (queued, taken) = self.lock().readiness_changes;
+                if is_readiness && queued != taken {
+                    break;
+                }
                 if catch_unwind(AssertUnwindSafe(|| listener(&event))).is_err() {
                     log::error!("a FeatureHub repository listener panicked");
                 }

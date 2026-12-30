@@ -502,11 +502,23 @@ pub(crate) fn new_http_client() -> Result<reqwest::Client, ConfigError> {
 /// Checks that a setting is a URL that can be requested. The error does not have it, as it can hold a password or token.
 pub(crate) fn check_url(setting: &str, url: &str) -> Result<(), ConfigError> {
     let parsed = reqwest::Url::parse(url);
-    if parsed.is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host()) {
+    let valid = parsed.is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host());
+    if valid && !has_escape_in_host(url) {
         Ok(())
     } else {
         error(format!("the {setting} is not an http or https URL"))
     }
+}
+
+/// Whether the host name of a valid http or https URL has a `%` in it: it is most likely a mistyped password, which
+/// parsing it would decode, and errors would then have (`request_url.host_name_escapes`).
+fn has_escape_in_host(url: &str) -> bool {
+    // as the parser reads it: without tabs and line breaks, and with any number of slashes, of either kind
+    let url = url.replace(['\t', '\n', '\r'], "");
+    let rest = url.split_once(':').map_or("", |(_, rest)| rest).trim_start_matches(['/', '\\']);
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    !host.starts_with('[') && host.contains('%')
 }
 
 /// The application's headers, without any that are the SDK's own.
@@ -724,5 +736,27 @@ mod tests {
         let headers = builder.into_config().unwrap().target.headers;
         assert_eq!(headers.len(), 1);
         assert_eq!(headers["x-shop"], "omu&co");
+    }
+
+    #[test]
+    fn a_host_name_with_an_escape_in_it_is_refused() {
+        for url in [
+            "http://always-wonder%C3%A9/",
+            "https://always%2Dwonder",
+            "HTTP:\\\\always%2Dwonder\\path",
+            "http:always%2Dwonder?kwong",
+            "http:/\t/always%2Dwonder#kwong",
+            "http://ling:kwong@always%2Dwonder:8085/a@b",
+        ] {
+            assert!(reqwest::Url::parse(url).is_ok(), "{url} is refused by the parser");
+            assert!(check_url("host", url).is_err(), "{url}");
+        }
+        for url in [
+            "http://li%6Eg:kwong%40pastry@localhost:8085/isaan%20/%40?dish=%25#%25",
+            "http://[::1]:8085/%25",
+            "http://localhost?dish=%40",
+        ] {
+            assert!(check_url("host", url).is_ok(), "{url}");
+        }
     }
 }

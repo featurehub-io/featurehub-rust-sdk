@@ -138,7 +138,8 @@ async fn nothing_logged_or_reported_has_a_secret() {
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
         let printed = format!("{}{}", text(&output.stdout), text(&output.stderr));
         assert!(output.status.success() && printed.contains("1 passed"), "{printed}");
-        assert!(!SECRETS.iter().any(|secret| printed.contains(secret)), "printed: {printed}");
+        let lowercase = printed.to_lowercase(); // as parsers write host names
+        assert!(!SECRETS.iter().any(|secret| lowercase.contains(secret)), "printed: {printed}");
         return;
     }
     log::set_logger(&Recorder).unwrap();
@@ -220,6 +221,13 @@ async fn nothing_logged_or_reported_has_a_secret() {
         format!("{USER}:{PASSWORD}@edge.example.com"),
         format!("{USER}:{PASSWORD}@edge.example.com/path?token={QUERY}"),
         format!("//{USER}:{PASSWORD}@edge.example.com"),
+        // host names with a % in them, which a parser decodes: the last is a name that it takes
+        format!("http://{PASSWORD}%40edge.example.com/"),
+        format!("http://{PASSWORD}%2Fx/"),
+        format!("http://{PASSWORD}%C3%A9/"),
+        format!("{PASSWORD}%40edge.example.com/"),
+        format!("{PASSWORD}%2Fx/"),
+        format!("{PASSWORD}%C3%A9/"),
         format!("//{PASSWORD}/path"),
         format!("{USER}://{PASSWORD}/path"),
         format!("{USER}:{PASSWORD}/path"),
@@ -278,7 +286,9 @@ async fn nothing_logged_or_reported_has_a_secret() {
     ] {
         assert!(heard.iter().any(|line| line.contains(expected)), "nothing said {expected:?}");
     }
-    let leaks: Vec<_> =
-        heard.iter().filter(|line| SECRETS.iter().any(|secret| line.contains(secret))).collect();
+    let leaks: Vec<_> = heard
+        .iter()
+        .filter(|line| SECRETS.iter().any(|secret| line.to_lowercase().contains(secret)))
+        .collect();
     assert!(leaks.is_empty(), "{} of {}: {leaks:#?}", leaks.len(), heard.len());
 }
