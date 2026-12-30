@@ -171,10 +171,18 @@ async fn nothing_logged_or_reported_has_a_secret() {
     }
     hosts.push("127.0.0.1:1".to_owned()); // nothing listens there
     hosts.push("[orm".to_owned()); // not a URL
+    let mut hosts: Vec<_> = hosts.iter().map(|host| format!("http://{USER}:{PASSWORD}@{host}")).collect();
+    // mistyped, but URLs all the same: one that answers, one that rejects and one that nothing listens at
+    for host in [serve(200, "GET URL").await, serve(403, FEATURE).await, "127.0.0.1:1".to_owned()] {
+        hosts.push(format!("http:/{USER}:{PASSWORD}@{host}"));
+        hosts.push(format!("http:{USER}:{PASSWORD}@{host}"));
+        // a password with a / in it: the user is read as the host, and the rest is the path
+        hosts.push(format!("http://{host}/{PASSWORD}@edge.example.com"));
+    }
     let api_key = format!("default/isaan/{KEY}");
     let api_key = api_key.as_str();
     let uses = hosts.iter().map(|host| async move {
-        let url = |path: &str| format!("http://{USER}:{PASSWORD}@{host}{path}?token={QUERY}");
+        let url = |path: &str| format!("{host}{path}?token={QUERY}");
         let edge = |mode| {
             let builder = FeatureHubProvider::builder().host(url("")).api_key(api_key).mode(mode);
             if mode == ConnectMode::Streaming {
@@ -210,6 +218,8 @@ async fn nothing_logged_or_reported_has_a_secret() {
         format!("{USER}:{PASSWORD}@edge.example.com"),
         format!("{USER}:{PASSWORD}@edge.example.com/path?token={QUERY}"),
         format!("//{USER}:{PASSWORD}@edge.example.com"),
+        format!("{USER}:{PASSWORD}/path"),
+        format!("{USER}:{PASSWORD}"),
         format!("http://{USER}:{PASSWORD}/path?token={QUERY}"), // the password is read as the port
         format!("http://{USER}:{PASSWORD}"),
         format!("http://{USER}:{PASSWORD}@"),
