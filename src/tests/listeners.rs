@@ -134,3 +134,60 @@ async fn listeners_that_wait() {
     }
     assert!(failed.is_empty(), "{failed:#?}");
 }
+
+/// Nothing waits for a listener to finish (`no_locks`): not closing the provider, dropping it, nor the end of the
+/// runtime.
+#[test]
+fn nothing_waits_for_a_listener_that_does_not_return() {
+    let (go, wait) = mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(wait);
+    let (done, finished) = mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let server = runtime.block_on(Server::start(evaluated));
+        let provider = edge(&server, SERVER_KEY).mode(ConnectMode::Streaming).build().unwrap();
+        let (give, told) = mpsc::channel();
+        let subscription = provider.repository().subscribe(move |_| {
+            let _ = give.send(());
+            let _ = wait.lock().unwrap().recv();
+        });
+        runtime.block_on(provider.clone().initialize(&plan("free")));
+        told.recv().unwrap();
+        let started = Instant::now();
+        provider.close();
+        done.send(started.elapsed()).unwrap();
+        let started = Instant::now();
+        drop((subscription, provider, server));
+        done.send(started.elapsed()).unwrap();
+        let started = Instant::now();
+        drop(runtime);
+        done.send(started.elapsed()).unwrap();
+    });
+    for step in ["closing", "dropping", "ending the runtime"] {
+        let took = finished.recv_timeout(LIMIT).unwrap_or_else(|_| panic!("{step} waits for the listener"));
+        assert!(took < Duration::from_secs(1), "{step}: {took:?}");
+    }
+    drop(go);
+}
+
+/// The listener itself reads a flag, with passive polling that is always due.
+#[tokio::test]
+async fn a_listener_that_reads_a_flag_does_not_wait_for_its_own_request() {
+    let server = Server::start(evaluated).await;
+    let builder = edge(&server, SERVER_KEY).mode(ConnectMode::PassivePolling).poll_interval(millis(1));
+    let provider = builder.wait_for_ready(LIMIT).build().unwrap();
+    let (give, found) = mpsc::channel();
+    let (using, runtime) = (provider.clone(), tokio::runtime::Handle::current());
+    let _subscription = provider.repository().subscribe(move |event| {
+        if matches!(event, RepositoryEvent::Readiness(Readiness::Ready)) {
+            let started = Instant::now();
+            let read = runtime.block_on(using.resolve_string_value("dish", &plan("free")));
+            let _ = give.send((read.map(|found| found.value).ok(), started.elapsed()));
+        }
+    });
+    provider.clone().initialize(&plan("free")).await;
+    let (read, took) =
+        tokio::task::spawn_blocking(move || found.recv_timeout(LIMIT * 2)).await.unwrap().unwrap();
+    assert_eq!(read.as_deref(), Some("plan=free,userkey=lingling"));
+    assert!(took < Duration::from_secs(1), "{took:?}");
+}

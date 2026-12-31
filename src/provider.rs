@@ -508,8 +508,9 @@ impl FeatureHubProvider {
                 return;
             }
             emitted.initialised = true;
+            self.0.events.send(ProviderEvent::Error { fatal: false, message: message.clone() });
+            drop(emitted); // the application's logger may use the provider
             log::error!("{message}");
-            self.0.events.send(ProviderEvent::Error { fatal: false, message });
         }
         // one that was only not ready in time can still become ready
         if repository.status().readiness == Readiness::Failed {

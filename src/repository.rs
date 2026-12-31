@@ -154,28 +154,6 @@ impl Listeners {
 /// Which of the listeners.
 type Whose = fn(&mut State) -> &mut Listeners;
 
-/// Delivers to the application's listeners on another thread. If that is not to run, as its runtime is shutting down,
-/// what is queued is left for the next change to deliver.
-struct Delivery {
-    repository: Arc<FeatureRepository>,
-    done: bool,
-}
-
-impl Delivery {
-    fn run(mut self) {
-        self.repository.deliver(|state| &mut state.applications);
-        self.done = true;
-    }
-}
-
-impl Drop for Delivery {
-    fn drop(&mut self) {
-        if !self.done {
-            self.repository.lock().applications.delivering = false;
-        }
-    }
-}
-
 /// The local store of features that flags are resolved from. Transports and stores fill it.
 pub struct FeatureRepository {
     state: Mutex<State>,
@@ -306,9 +284,10 @@ impl FeatureRepository {
     ///
     /// If the connection has already failed, or the environment is stale, it is told so at once.
     ///
-    /// Where there is a Tokio runtime, listeners are called on one of its threads for blocking work, one at a time, soon
-    /// after what they are told of. So a listener may block, change the context, or read a flag and wait for it; those
-    /// after it wait meanwhile.
+    /// Where there is a Tokio runtime, listeners are called on a thread of their own, one at a time, soon after what they
+    /// are told of. So a listener may block, change the context, or read a flag and wait for it (with the runtime's
+    /// [`Handle::block_on`](tokio::runtime::Handle::block_on)); only the listeners after it wait meanwhile. Nothing
+    /// waits for a listener to finish: not closing the provider, nor the end of the runtime.
     pub fn subscribe(
         self: &Arc<Self>,
         listener: impl Fn(&RepositoryEvent) + Send + Sync + 'static,
@@ -360,13 +339,18 @@ impl FeatureRepository {
         if applications {
             // Whatever made the change can hold what a listener needs, such as the turn to change the context or to make
             // a request. It is also often a task of a runtime, and a listener that waits would keep that thread from the
-            // tasks that this change has just woken. So they are called on another thread (`no_locks`)
-            match (tokio::runtime::Handle::try_current(), self.myself.upgrade()) {
-                (Ok(runtime), Some(repository)) => {
-                    let delivery = Delivery { repository, done: false };
-                    runtime.spawn_blocking(move || delivery.run());
-                }
-                _ => self.deliver(|state| &mut state.applications),
+            // tasks that this change has just woken. So they are called on another thread, and not one of the runtime's
+            // own for blocking work, as it does not end before those do (`no_locks`)
+            let runtime = tokio::runtime::Handle::try_current().ok();
+            let on_a_thread = runtime.zip(self.myself.upgrade()).is_some_and(|(runtime, repository)| {
+                let deliver = move || {
+                    let _runtime = runtime.enter(); // so that a listener can start tasks
+                    repository.deliver(|state| &mut state.applications);
+                };
+                std::thread::Builder::new().name("featurehub-listeners".into()).spawn(deliver).is_ok()
+            });
+            if !on_a_thread {
+                self.deliver(|state| &mut state.applications);
             }
         }
     }
@@ -633,7 +617,6 @@ impl FeatureRepository {
         if state.status.environment_stale {
             return true;
         }
-        log::warn!("the FeatureHub environment is stale: its features will not be updated again");
         state.status.environment_stale = true;
         let mut events = Vec::new();
         if state.status.readiness == Readiness::Ready {
@@ -641,6 +624,7 @@ impl FeatureRepository {
         }
         events.push(RepositoryEvent::EnvironmentStale);
         self.publish(state, events);
+        log::warn!("the FeatureHub environment is stale: its features will not be updated again");
         true
     }
 

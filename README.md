@@ -211,8 +211,8 @@ environment. Flags still resolve, from the last features. A lost connection that
 `provider.repository()` gives the features held and the state of the connection, and `subscribe` on it follows them in
 more detail. Its `Readiness::Stale` means that there are features to use, though they may not be current. A subscriber can
 be told `Stale` without being told `Ready` first, so code that waits for the first features must go on for either.
-Subscribers are called one at a time, on a thread where they may block: one may change the user's plan, say, or resolve a
-flag, and wait for it.
+Subscribers are called one at a time, on a thread of their own where they may block: one may change the user's plan, say,
+or resolve a flag, and wait for it.
 
 Local values
 ------------
@@ -346,7 +346,8 @@ What it does not do
 Logging
 -------
 
-It logs with the [`log`](https://docs.rs/log) crate. Set up any logger, such as `env_logger`.
+It logs with the [`log`](https://docs.rs/log) crate. Set up any logger, such as `env_logger`. A logger of your own may
+use the provider, but must not wait for another thread that uses it.
 
 The provider's own messages never have an API key, or a URL's password or query. If you give it an `http_client` of your
 own, you are responsible for what that client logs, and for what an error report or trace can show of it. With reqwest's
