@@ -70,8 +70,8 @@ one user. Never use it in a server that handles requests for many users: that ne
 context for each call.
 
 That user's own attributes may change, such as their plan. Resolving a flag with the changed context, or calling
-`provider.set_context` with it, fetches the features again, and every other call waits meanwhile. If they do not arrive
-within `wait_for_ready`, the result is a `ProviderNotReady` error.
+`provider.set_context` with it, fetches the features again, and every other call waits meanwhile, even if none had
+arrived before. If they do not arrive within `wait_for_ready`, the result is a `ProviderNotReady` error.
 
 The provider refuses any other user. **Give the user's targeting key each time you resolve a flag**: the first one is the
 provider's user, and a context with a different one gets an `InvalidContext` error, without a request. A flag resolved
@@ -211,6 +211,8 @@ environment. Flags still resolve, from the last features. A lost connection that
 `provider.repository()` gives the features held and the state of the connection, and `subscribe` on it follows them in
 more detail. Its `Readiness::Stale` means that there are features to use, though they may not be current. A subscriber can
 be told `Stale` without being told `Ready` first, so code that waits for the first features must go on for either.
+Subscribers are called one at a time, on a thread where they may block: one may change the user's plan, say, or resolve a
+flag, and wait for it.
 
 Local values
 ------------

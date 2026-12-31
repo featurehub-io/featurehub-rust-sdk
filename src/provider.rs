@@ -236,7 +236,7 @@ impl FeatureHubProvider {
         let events =
             Arc::new(Events { sender: broadcast::Sender::new(EVENT_CAPACITY), emitted: Mutex::default() });
         let (listener, repository) = (events.clone(), Arc::downgrade(&config.repository));
-        let subscription = config.repository.subscribe(move |event| {
+        let subscription = config.repository.subscribe_own(move |event| {
             if let Some(repository) = repository.upgrade() {
                 listener.on_repository_event(event, repository.status());
             }
@@ -657,24 +657,9 @@ impl FeatureHubProvider {
         }
     }
 
-    /// Whether [`await_context`](Self::await_context) is going to ask for this context's features. With none held yet a
-    /// resolution does not wait for them, so passive polling that is due is given the context to ask with.
+    /// Whether [`await_context`](Self::await_context) is going to ask for this context's features.
     fn is_changing(&self, context: &FeatureContext) -> bool {
-        let repository = self.repository();
-        let wire = context.wire();
-        let header = header_of(&wire);
-        if repository.context().header == header {
-            return false;
-        }
-        if repository.status().has_features {
-            return true;
-        }
-        if self.0.config.polling.as_ref().is_some_and(|polling| polling.is_due()) {
-            if let Ok(_turn) = self.0.turn.try_lock() {
-                repository.change_context(&header, wire);
-            }
-        }
-        false
+        self.repository().context().header != header_of(&context.wire())
     }
 
     async fn resolve<T: Kind>(
@@ -703,18 +688,31 @@ impl FeatureHubProvider {
             let _ = self.unless_closed(timeout_at(deadline, transport.refresh_if_stale())).await?;
         }
 
+        let rejected = || {
+            let code = EvaluationErrorCode::General(PROVIDER_FATAL.into());
+            failure(code, "FeatureHub rejected the connection: check the API key")
+        };
         let status = repository.status();
         if !status.has_features {
-            return Err(if status.readiness == Readiness::Failed {
-                let code = EvaluationErrorCode::General(PROVIDER_FATAL.into());
-                failure(code, "FeatureHub rejected the connection: check the API key")
-            } else {
-                failure(EvaluationErrorCode::ProviderNotReady, "no features have arrived yet")
-            });
+            if status.readiness == Readiness::Failed {
+                return Err(rejected());
+            }
+            // a changed context's features are asked for and waited for, though there were none for the one before
+            if !changing && !(may_ask && status.awaiting_context) {
+                return Err(failure(EvaluationErrorCode::ProviderNotReady, "no features have arrived yet"));
+            }
         }
         let context = context?;
         let features = if *sends_context {
-            self.unless_closed(self.await_context(&context, deadline, false)).await??
+            let awaited = self.unless_closed(self.await_context(&context, deadline, false)).await?;
+            awaited.map_err(|error| {
+                let status = repository.status();
+                if !status.has_features && status.readiness == Readiness::Failed {
+                    rejected()
+                } else {
+                    error
+                }
+            })?
         } else {
             repository.view()
         };

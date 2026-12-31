@@ -438,7 +438,7 @@ impl FeatureHubProviderBuilder {
             None => new_http_client()?,
         };
         let target = TransportTarget {
-            repository: Arc::new(FeatureRepository::new()),
+            repository: FeatureRepository::new(),
             host,
             api_key,
             features_url,
@@ -748,6 +748,9 @@ mod tests {
             "http:///always%61wonder/",
             "https:///ling@always%C3%A9",
             "http:/\\always%61wonder/",
+            "http:always%61wonder/",
+            "http:/always%61wonder/",
+            "http://\\/always%61wonder/",
             "http:\\/always%61wonder/",
             "http:/\t/always%2Dwonder#kwong",
             "\u{1} http://always%2Dwonder/",

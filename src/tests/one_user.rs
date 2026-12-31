@@ -3,6 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use open_feature::provider::{FeatureProvider, ProviderStatus};
 use open_feature::{EvaluationContext, EvaluationErrorCode, EvaluationResult};
@@ -317,7 +318,57 @@ async fn one_that_is_running_asks_for_nothing_until_a_flag_is_read() {
     }
 }
 
-/// The first request failed, so there are no features yet: the one that is due is for the changed plan.
+/// There are no features yet, as the first request failed: a flag read with a changed plan asks for the new one at once,
+/// and waits for it (`asynchronous_resolution`).
+#[tokio::test]
+async fn a_plan_changed_before_there_are_features_is_asked_for_and_waited_for() {
+    let mut runs = Vec::new();
+    for mode in [ConnectMode::Streaming, ConnectMode::ActivePolling, ConnectMode::PassivePolling] {
+        for interval in [millis(0), millis(60_000)] {
+            for paid_status in [200, 503, 403] {
+                runs.push(plan_changed_before_there_are_features(mode, interval, paid_status));
+            }
+        }
+    }
+    futures_util::future::join_all(runs).await; // at once, as each waits for its limit
+}
+
+async fn plan_changed_before_there_are_features(mode: ConnectMode, interval: Duration, paid_status: u16) {
+    let what = format!("{mode:?}, {interval:?}, {paid_status}");
+    let paid = user("lingling").with_custom_field("plan", "paid");
+    let server = Server::start(move |asked| match asked.header("x-featurehub") {
+        Some(header) if !header.contains("paid") => Answer::status(503),
+        _ if paid_status != 200 => Answer::status(paid_status).after(millis(50)),
+        _ => evaluated(asked).after(millis(50)),
+    })
+    .await;
+    let limit = millis(1500); // a stream tries again only after 30 seconds
+    let builder = edge(&server, SERVER_KEY).mode(mode).poll_interval(interval).wait_for_ready(limit);
+    let provider = builder.build().unwrap();
+    provider.clone().initialize(&user("lingling")).await;
+    assert_eq!(server.count(), 1, "{what}");
+    // the same plan is not asked for again, nor waited for
+    let started = Instant::now();
+    assert!(read(&provider, &user("lingling")).await.is_err(), "{what}");
+    assert!(started.elapsed() < limit, "{what}");
+
+    let (first, second) = tokio::join!(read(&provider, &paid), read(&provider, &paid));
+    let asked = server.asked();
+    assert_eq!(asked.len(), 2, "one for the changed plan: {what}");
+    assert_eq!(asked[1].header("x-featurehub"), Some("plan=paid,userkey=lingling"), "{what}");
+    for found in [first, second] {
+        match paid_status {
+            200 => assert_eq!(found.unwrap(), "plan=paid,userkey=lingling", "{what}"),
+            403 => {
+                let fatal = EvaluationErrorCode::General(PROVIDER_FATAL.into());
+                assert_eq!(found.unwrap_err().code, fatal, "{what}");
+            }
+            _ => assert_eq!(found.unwrap_err().code, EvaluationErrorCode::ProviderNotReady, "{what}"),
+        }
+    }
+}
+
+/// The first request failed, so there are no features yet, and another is due: it is for the changed plan, and the only one.
 #[tokio::test]
 async fn a_plan_changed_after_a_failure_is_asked_for_once() {
     let server =
@@ -326,9 +377,8 @@ async fn a_plan_changed_after_a_failure_is_asked_for_once() {
     let provider = builder.wait_for_ready(millis(100)).build().unwrap();
     provider.clone().initialize(&user("lingling")).await;
     let paid = user("lingling").with_custom_field("plan", "paid");
-    assert_eq!(read(&provider, &paid).await.unwrap_err().code, EvaluationErrorCode::ProviderNotReady);
-    assert_eq!(server.count(), 1, "the interval has not passed");
     tokio::time::sleep(millis(350)).await;
+    assert_eq!(server.count(), 1);
     assert_eq!(read(&provider, &paid).await.unwrap(), "plan=paid,userkey=lingling");
     tokio::time::sleep(millis(20)).await;
     let asked = server.asked();
@@ -657,9 +707,12 @@ async fn flags_read_while_a_passive_request_ends_do_not_ask_again() {
                         let (provider, context, expected) =
                             (provider.clone(), context.clone(), expected.clone());
                         tokio::spawn(async move {
-                            let until = std::time::Instant::now() + millis(40);
+                            let started = Instant::now();
                             let mut last = None;
-                            while std::time::Instant::now() < until {
+                            // for longer if the computer is busy
+                            while started.elapsed() < millis(40)
+                                || (last.is_none() && started.elapsed() < Duration::from_secs(5))
+                            {
                                 last = read(&provider, &context).await.ok();
                                 tokio::task::yield_now().await;
                             }

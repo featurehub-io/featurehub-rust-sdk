@@ -340,8 +340,9 @@ async fn a_yaml_store_is_ignored_once_featurehub_has_sent_its_features() {
         }
         let told: Arc<Mutex<Vec<String>>> = Arc::default();
         let heard = told.clone();
-        let _subscription =
-            provider.repository().subscribe(move |event| heard.lock().unwrap().push(format!("{event:?}")));
+        let _subscription = provider
+            .repository()
+            .subscribe_own(move |event| heard.lock().unwrap().push(format!("{event:?}")));
         provider.clone().initialize(&on_plan("free")).await;
         assert_eq!(*told.lock().unwrap(), Vec::<String>::new());
         assert!(provider.repository().feature("only-here").is_none());
