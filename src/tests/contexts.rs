@@ -264,7 +264,7 @@ async fn an_earlier_contexts_rejection_does_not_stop_the_next() {
 /// The same, without a race: each way that a source says it has ended, for a context that has just changed.
 #[tokio::test]
 async fn an_end_is_of_the_context_it_was_for() {
-    let repository = Arc::new(FeatureRepository::new());
+    let repository = FeatureRepository::new();
     repository.change_context("city=bangkok", Default::default());
     let bangkok = repository.receiver();
     repository.change_context("city=isaan", Default::default());
@@ -278,7 +278,7 @@ async fn an_end_is_of_the_context_it_was_for() {
     );
     let events = Arc::new(std::sync::Mutex::new(0));
     let counted = events.clone();
-    let _subscription = repository.subscribe(move |_| *counted.lock().unwrap() += 1);
+    let _subscription = repository.subscribe_own(move |_| *counted.lock().unwrap() += 1);
     assert!(!bangkok.set_features(features()));
     assert!(!bangkok.set_feature(features().remove(0)));
     assert!(!bangkok.delete_feature(Some("1"), None));
@@ -316,7 +316,7 @@ async fn a_late_answer_that_ends_the_source_is_dropped_by_every_client() {
             if !applies {
                 continue; // your own server has no 236
             }
-            let repository = Arc::new(FeatureRepository::new());
+            let repository = FeatureRepository::new();
             repository.change_context("city=bangkok", Default::default());
             let context = repository.context();
             let count = server.count();
@@ -341,7 +341,8 @@ async fn a_stale_environment_is_of_the_context_it_was_for() {
         .await;
         let provider = fetching(&server, mode);
         let repository = Arc::downgrade(provider.repository());
-        let _subscription = provider.repository().subscribe(move |event| {
+        // at that very moment, as another thread could
+        let _subscription = provider.repository().subscribe_own(move |event| {
             let repository = repository.upgrade().unwrap();
             let bangkoks = repository.context_header().as_deref() == Some("city=bangkok");
             if bangkoks && matches!(event, RepositoryEvent::FeaturesReceived(..)) {
@@ -356,7 +357,7 @@ async fn a_stale_environment_is_of_the_context_it_was_for() {
     }
 }
 
-/// The application changes the context from a listener, while a full set is being applied: that set is the last
+/// The context changes while a full set is being applied: that set is the last
 /// context's, and must not be taken for the new one's.
 #[tokio::test]
 async fn a_full_set_is_of_the_context_it_was_for_when_a_listener_changes_it() {
@@ -370,7 +371,8 @@ async fn a_full_set_is_of_the_context_it_was_for_when_a_listener_changes_it() {
             let provider = fetching(&server, mode);
             let seen: Arc<std::sync::Mutex<Option<Status>>> = Arc::default();
             let (changing, first) = (provider.clone(), seen.clone());
-            let subscription = provider.repository().subscribe(move |event| {
+            // at that very moment, as another thread could
+            let subscription = provider.repository().subscribe_own(move |event| {
                 let wanted = match event {
                     RepositoryEvent::Readiness(readiness) => on_readiness && *readiness == Readiness::Ready,
                     RepositoryEvent::FeaturesReceived(..) => !on_readiness,
@@ -608,7 +610,7 @@ async fn an_older_version_for_a_new_context_is_used() {
 /// Each change of context counts, so the first bangkok's request is not the second's (`changed_back`).
 #[test]
 fn a_context_that_is_changed_back_to_is_a_new_one() {
-    let repository = Arc::new(FeatureRepository::new());
+    let repository = FeatureRepository::new();
     let change = |name: &str| repository.change_context(&format!("city={name}"), Default::default());
     let dish = |value: &str| vec![FeatureState::new("1", "dish", 1, FeatureType::String).with_value(value)];
     change("bangkok");
@@ -640,7 +642,7 @@ fn a_single_update_for_a_new_context_is_not_the_last_ones() {
     for held in [bangkoks(), Vec::new()] {
         for source in [Source::FeatureHub, Source::Store("juad")] {
             for stops in [true, false] {
-                let repository = Arc::new(FeatureRepository::new());
+                let repository = FeatureRepository::new();
                 repository.change_context("city=bangkok", Default::default());
                 repository.set_features(held.clone(), Source::FeatureHub);
                 let before = repository.view_for("city=bangkok").unwrap();
@@ -689,7 +691,7 @@ fn a_listeners_change_of_context_waits_for_its_own_full_set() {
         FeatureState::new(format!("id-{key}"), key, version, FeatureType::String).with_value(value)
     };
     for told_of in ["readiness", "new features", "a change"] {
-        let repository = Arc::new(FeatureRepository::new());
+        let repository = FeatureRepository::new();
         repository.change_context("plan=trial", Default::default());
         if told_of == "a change" {
             // the first full set is not one
@@ -776,7 +778,10 @@ async fn a_stores_features_are_not_a_context_that_changed_while_it_was_attaching
                 continue;
             }
             assert_eq!(provider.repository().readiness(), Readiness::NotReady, "{mode:?}");
-            assert!(provider.resolve_string_value("dish", &paid).await.is_err(), "{mode:?}");
+            // this waits for them too, and they may come in time: what it never gives is the store's
+            if let Ok(found) = provider.resolve_string_value("dish", &paid).await {
+                assert_eq!(found.value, "for plan=paid,userkey=lingling", "{mode:?}");
+            }
             let repository = provider.repository().clone();
             eventually("the paid plan's features", || repository.readiness() == Readiness::Ready).await;
             let found = provider.resolve_string_value("dish", &paid).await.unwrap().value;

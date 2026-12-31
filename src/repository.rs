@@ -116,20 +116,71 @@ struct State {
     context_chosen: bool,
     /// The source has sent a full set, for whatever context.
     source_answered: bool,
-    listeners: Vec<(u64, Listener)>,
     next_listener: u64,
+    /// The provider's own listener, told as things happen: it only passes them on.
+    own: Listeners,
+    /// The application's, and its stores'.
+    applications: Listeners,
+}
+
+#[derive(Default)]
+struct Listeners {
+    listeners: Vec<(u64, Listener)>,
     /// Events not delivered yet, each with the listeners there were when it happened.
-    queue: VecDeque<(Vec<Listener>, RepositoryEvent)>,
+    queue: VecDeque<(Vec<(u64, Listener)>, RepositoryEvent)>,
     /// How many changes of readiness have been queued, and how many of those have been taken from the queue: the one
     /// being delivered is still true if they are the same.
     readiness_changes: (u64, u64),
     delivering: bool,
 }
 
+impl Listeners {
+    fn push(&mut self, event: RepositoryEvent) {
+        if self.listeners.is_empty() {
+            return;
+        }
+        self.readiness_changes.0 += u64::from(matches!(event, RepositoryEvent::Readiness(_)));
+        self.queue.push_back((self.listeners.clone(), event));
+    }
+
+    /// Whether there is something to deliver that nothing is delivering: the caller then is.
+    fn begin(&mut self) -> bool {
+        let begins = !self.delivering && !self.queue.is_empty();
+        self.delivering |= begins;
+        begins
+    }
+}
+
+/// Which of the listeners.
+type Whose = fn(&mut State) -> &mut Listeners;
+
+/// Delivers to the application's listeners on another thread. If that is not to run, as its runtime is shutting down,
+/// what is queued is left for the next change to deliver.
+struct Delivery {
+    repository: Arc<FeatureRepository>,
+    done: bool,
+}
+
+impl Delivery {
+    fn run(mut self) {
+        self.repository.deliver(|state| &mut state.applications);
+        self.done = true;
+    }
+}
+
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        if !self.done {
+            self.repository.lock().applications.delivering = false;
+        }
+    }
+}
+
 /// The local store of features that flags are resolved from. Transports and stores fill it.
 pub struct FeatureRepository {
     state: Mutex<State>,
     status: watch::Sender<Status>,
+    myself: Weak<Self>,
 }
 
 /// Follows a repository until it is dropped.
@@ -142,13 +193,15 @@ pub struct RepositorySubscription {
 impl Drop for RepositorySubscription {
     fn drop(&mut self) {
         if let Some(repository) = self.repository.upgrade() {
-            repository.lock().listeners.retain(|(id, _)| *id != self.id);
+            let mut state = repository.lock();
+            state.own.listeners.retain(|(id, _)| *id != self.id);
+            state.applications.listeners.retain(|(id, _)| *id != self.id);
         }
     }
 }
 
 impl FeatureRepository {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new() -> Arc<Self> {
         let status = Status {
             readiness: Readiness::NotReady,
             connection_failed: false,
@@ -158,7 +211,7 @@ impl FeatureRepository {
             fetched: false,
             epoch: 0,
         };
-        Self {
+        Arc::new_cyclic(|myself| Self {
             state: Mutex::new(State {
                 features: Arc::default(),
                 status,
@@ -166,14 +219,13 @@ impl FeatureRepository {
                 held_for: String::new(),
                 context_chosen: false,
                 source_answered: false,
-                listeners: Vec::new(),
                 next_listener: 0,
-                queue: VecDeque::new(),
-                readiness_changes: (0, 0),
-                delivering: false,
+                own: Listeners::default(),
+                applications: Listeners::default(),
             }),
             status: watch::Sender::new(status),
-        }
+            myself: myself.clone(),
+        })
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -253,50 +305,92 @@ impl FeatureRepository {
     /// Calls `listener` for everything that happens from now on, in order, until the subscription is dropped.
     ///
     /// If the connection has already failed, or the environment is stale, it is told so at once.
+    ///
+    /// Where there is a Tokio runtime, listeners are called on one of its threads for blocking work, one at a time, soon
+    /// after what they are told of. So a listener may block, change the context, or read a flag and wait for it; those
+    /// after it wait meanwhile.
     pub fn subscribe(
         self: &Arc<Self>,
         listener: impl Fn(&RepositoryEvent) + Send + Sync + 'static,
     ) -> RepositorySubscription {
-        let listener: Listener = Arc::new(listener);
+        self.add_listener(Arc::new(listener), |state| &mut state.applications)
+    }
+
+    /// For the provider itself: `listener` is called as things happen, so it must not wait for anything.
+    pub(crate) fn subscribe_own(
+        self: &Arc<Self>,
+        listener: impl Fn(&RepositoryEvent) + Send + Sync + 'static,
+    ) -> RepositorySubscription {
+        self.add_listener(Arc::new(listener), |state| &mut state.own)
+    }
+
+    fn add_listener(self: &Arc<Self>, listener: Listener, whose: Whose) -> RepositorySubscription {
         let mut state = self.lock();
         let id = state.next_listener;
         state.next_listener += 1;
+        let Status { connection_failed, environment_stale, .. } = state.status;
+        let listeners = whose(&mut state);
         for (happened, event) in [
-            (state.status.connection_failed, RepositoryEvent::ConnectionFailed),
-            (state.status.environment_stale, RepositoryEvent::EnvironmentStale),
+            (connection_failed, RepositoryEvent::ConnectionFailed),
+            (environment_stale, RepositoryEvent::EnvironmentStale),
         ] {
             if happened {
-                state.queue.push_back((vec![listener.clone()], event));
+                listeners.queue.push_back((vec![(id, listener.clone())], event));
             }
         }
-        state.listeners.push((id, listener));
+        listeners.listeners.push((id, listener));
         self.publish(state, Vec::new());
         RepositorySubscription { repository: Arc::downgrade(self), id }
     }
 
-    /// Ends a change made under the lock: publishes the status, then delivers the events with no lock held, so that
-    /// listeners may call the repository. Events are delivered in order, by one thread at a time.
+    /// Ends a change made under the lock: publishes the status, then has the events delivered.
     fn publish<'a>(&'a self, mut state: MutexGuard<'a, State>, events: Vec<RepositoryEvent>) {
         let status = state.status;
         self.status.send_if_modified(|current| std::mem::replace(current, status) != status);
         for event in events {
-            state.readiness_changes.0 += u64::from(matches!(event, RepositoryEvent::Readiness(_)));
-            let listeners = state.listeners.iter().map(|(_, listener)| listener.clone()).collect();
-            state.queue.push_back((listeners, event));
+            state.own.push(event.clone());
+            state.applications.push(event);
         }
-        if state.delivering {
-            return;
+        let own = state.own.begin();
+        let applications = state.applications.begin();
+        drop(state);
+        if own {
+            self.deliver(|state| &mut state.own);
         }
-        state.delivering = true;
-        while let Some((listeners, event)) = state.queue.pop_front() {
+        if applications {
+            // Whatever made the change can hold what a listener needs, such as the turn to change the context or to make
+            // a request. It is also often a task of a runtime, and a listener that waits would keep that thread from the
+            // tasks that this change has just woken. So they are called on another thread (`no_locks`)
+            match (tokio::runtime::Handle::try_current(), self.myself.upgrade()) {
+                (Ok(runtime), Some(repository)) => {
+                    let delivery = Delivery { repository, done: false };
+                    runtime.spawn_blocking(move || delivery.run());
+                }
+                _ => self.deliver(|state| &mut state.applications),
+            }
+        }
+    }
+
+    /// Delivers what is queued, with no lock held, so that listeners may call the repository. Events are delivered in
+    /// order, by one thread at a time.
+    fn deliver(&self, whose: Whose) {
+        let mut state = self.lock();
+        while let Some((listeners, event)) = whose(&mut state).queue.pop_front() {
             let is_readiness = matches!(event, RepositoryEvent::Readiness(_));
-            state.readiness_changes.1 += u64::from(is_readiness);
+            whose(&mut state).readiness_changes.1 += u64::from(is_readiness);
             drop(state);
-            for listener in listeners {
-                // another listener, or another thread, may have changed it meanwhile
-                let (queued, taken) = self.lock().readiness_changes;
-                if is_readiness && queued != taken {
-                    break;
+            for (id, listener) in listeners {
+                {
+                    // another listener, or another thread, may have changed it meanwhile, or dropped the subscription
+                    let mut state = self.lock();
+                    let now = whose(&mut state);
+                    let (queued, taken) = now.readiness_changes;
+                    if is_readiness && queued != taken {
+                        break;
+                    }
+                    if !now.listeners.iter().any(|(other, _)| *other == id) {
+                        continue;
+                    }
                 }
                 if catch_unwind(AssertUnwindSafe(|| listener(&event))).is_err() {
                     log::error!("a FeatureHub repository listener panicked");
@@ -304,7 +398,7 @@ impl FeatureRepository {
             }
             state = self.lock();
         }
-        state.delivering = false;
+        whose(&mut state).delivering = false;
     }
 
     // --- filling ---

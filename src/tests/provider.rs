@@ -861,7 +861,7 @@ fn feature(id: &str, version: i64, value: &str) -> FeatureState {
 
 #[test]
 fn a_feature_made_again_replaces_the_old_one() {
-    let repository = Arc::new(FeatureRepository::new());
+    let repository = FeatureRepository::new();
     let value = || repository.feature("ling-orm").unwrap().value.clone();
     repository.set_features(vec![feature("1", 7, "old")], Source::FeatureHub);
     repository.set_features(vec![feature("1", 6, "older")], Source::FeatureHub);
@@ -887,7 +887,7 @@ fn a_feature_made_again_replaces_the_old_one() {
 
 #[test]
 fn listeners_hear_everything_once_and_in_order() {
-    let repository = Arc::new(FeatureRepository::new());
+    let repository = FeatureRepository::new();
     let heard: Arc<Mutex<Vec<String>>> = Arc::default();
     let listen = |name: &'static str| {
         let (heard, repository) = (heard.clone(), Arc::downgrade(&repository));
@@ -1043,6 +1043,85 @@ impl Transport for Idle {
     async fn start(&self) {}
     async fn context_changed(&self) {}
     fn close(&self) {}
+}
+
+/// Conformance `transport-context-again`: it panics the first time it is told of a context.
+struct FailsOnce(TransportTarget, Mutex<Vec<String>>);
+
+#[async_trait]
+impl Transport for Arc<FailsOnce> {
+    async fn start(&self) {
+        self.0.repository.set_features(vec![feature("1", 1, "free")], Source::FeatureHub);
+    }
+
+    async fn context_changed(&self) {
+        let plan = self.0.repository.context_attributes()["plan"].join(",");
+        let first = {
+            let mut told = self.1.lock().unwrap();
+            told.push(plan.clone());
+            told.len() == 1
+        };
+        assert!(!first, "always wonder");
+        self.0.repository.set_features(vec![feature("1", 1, &plan)], Source::FeatureHub);
+    }
+
+    fn close(&self) {}
+}
+
+#[tokio::test]
+async fn a_transport_that_failed_is_told_the_context_when_it_is_set_again() {
+    let plan = |plan: &str| user("lingling").with_custom_field("plan", plan);
+    let (give, made) = std::sync::mpsc::channel();
+    let builder = builder().wait_for_ready(millis(100)).send_context(true).transport(move |target| {
+        let transport = Arc::new(FailsOnce(target, Mutex::default()));
+        give.send(transport.clone()).unwrap();
+        transport
+    });
+    let mut provider = builder.build().unwrap();
+    let transport = made.recv().unwrap();
+    let told = || transport.1.lock().unwrap().clone();
+    provider.initialize(&plan("free")).await;
+    assert!(provider.set_context(&plan("silver")).await.is_err());
+    // reading a flag is not asking again
+    assert!(provider.resolve_string_value("ling-orm", &plan("silver")).await.is_err());
+    assert_eq!(told(), ["silver"], "nothing tells it again by itself");
+    provider.set_context(&plan("silver")).await.unwrap();
+    assert_eq!(provider.resolve_string_value("ling-orm", &plan("silver")).await.unwrap().value, "silver");
+    provider.set_context(&plan("paid")).await.unwrap();
+    assert_eq!(provider.resolve_string_value("ling-orm", &plan("paid")).await.unwrap().value, "paid");
+    assert_eq!(told(), ["silver", "silver", "paid"]);
+}
+
+/// Conformance `transport-context-again`, its last run: a store's features are not FeatureHub's answer.
+#[tokio::test]
+async fn a_context_whose_request_failed_is_asked_for_again_though_a_store_has_its_features() {
+    let server = Server::start(|asked| match asked.number {
+        1 | 2 => Answer::status(503),
+        _ => evaluated(asked).after(millis(100)),
+    })
+    .await;
+    let isaan = in_city("isaan");
+    let builder = once(&server, SERVER_KEY).store(PerContext);
+    let mut provider = builder.build().unwrap();
+    provider.initialize(&isaan).await;
+    server.wait_for(1).await;
+    let ready = |provider: &FeatureHubProvider| provider.repository().readiness() == Readiness::Ready;
+    for asked in [1, 2, 3] {
+        assert!(ready(&provider));
+        assert_eq!(read(&provider, "isaan").await, Ok("city=isaan".into()), "the store's, after {asked}");
+        if asked < 3 {
+            tokio::time::sleep(millis(50)).await; // the failure has been seen
+            assert_eq!(server.count(), asked, "nothing asks again by itself");
+            provider.set_context(&isaan).await.unwrap();
+            server.wait_for(asked + 1).await;
+        }
+    }
+    let held = || provider.repository().feature("dish").unwrap().value.clone();
+    eventually("FeatureHub's own features", || held() == "for isaan").await;
+    assert_eq!(read(&provider, "isaan").await, Ok("for isaan".into()));
+    provider.set_context(&isaan).await.unwrap();
+    tokio::time::sleep(millis(50)).await;
+    assert_eq!(server.count(), 3, "it has answered");
 }
 
 #[tokio::test]
@@ -1345,7 +1424,7 @@ async fn updates_are_put_to_edge_once_each() {
 fn a_listener_is_only_told_of_readiness_that_is_still_so() {
     let features = || crate::repository::decode_features(&json!([string("dish", 1, "tofu")])).unwrap();
     for again in [false, true] {
-        let repository = Arc::new(crate::FeatureRepository::new());
+        let repository = crate::FeatureRepository::new();
         let told: [Arc<Mutex<Vec<Readiness>>>; 2] = Default::default();
         let subscriptions: Vec<_> = told
             .iter()
