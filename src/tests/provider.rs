@@ -1036,6 +1036,34 @@ impl Transport for Pusher {
     fn close(&self) {}
 }
 
+struct Idle;
+
+#[async_trait]
+impl Transport for Idle {
+    async fn start(&self) {}
+    async fn context_changed(&self) {}
+    fn close(&self) {}
+}
+
+#[tokio::test]
+async fn a_transport_that_fails_as_it_is_made_has_failed() {
+    let provider = builder()
+        .transport(|target: TransportTarget| {
+            target.repository.connection_failed();
+            Idle
+        })
+        .build()
+        .unwrap();
+    let mut events = provider.events();
+    let mut registered = provider.clone();
+    let started = Instant::now();
+    registered.initialize(&EvaluationContext::default()).await;
+    assert!(started.elapsed() < Duration::from_secs(2), "it waited for features");
+    assert!(matches!(events.recv().await, Ok(ProviderEvent::Error { fatal: true, .. })));
+    assert_eq!(provider.repository().readiness(), Readiness::Failed);
+    assert!(provider.repository().is_connection_failed());
+}
+
 #[tokio::test]
 async fn a_custom_transport_fills_the_repository() {
     let provider = initialised(builder().transport(Pusher).send_context(true)).await;

@@ -745,7 +745,13 @@ mod tests {
             "https://always%2Dwonder",
             "HTTP:\\\\always%2Dwonder\\path",
             "http:always%2Dwonder?kwong",
+            "http:///always%61wonder/",
+            "https:///ling@always%C3%A9",
+            "http:/\\always%61wonder/",
+            "http:\\/always%61wonder/",
             "http:/\t/always%2Dwonder#kwong",
+            "\u{1} http://always%2Dwonder/",
+            "\u{1}h\nttp://always%2Dwonder/",
             "http://ling:kwong@always%2Dwonder:8085/a@b",
         ] {
             assert!(reqwest::Url::parse(url).is_ok(), "{url} is refused by the parser");
