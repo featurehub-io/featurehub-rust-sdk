@@ -1089,6 +1089,9 @@ async fn a_transport_that_failed_is_told_the_context_when_it_is_set_again() {
     assert_eq!(provider.resolve_string_value("ling-orm", &plan("silver")).await.unwrap().value, "silver");
     provider.set_context(&plan("paid")).await.unwrap();
     assert_eq!(provider.resolve_string_value("ling-orm", &plan("paid")).await.unwrap().value, "paid");
+    // once it has answered it is not told of the same context again
+    provider.set_context(&plan("paid")).await.unwrap();
+    provider.initialize(&plan("paid")).await;
     assert_eq!(told(), ["silver", "silver", "paid"]);
 }
 

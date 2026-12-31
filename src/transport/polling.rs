@@ -119,7 +119,7 @@ impl Poller {
     }
 
     async fn request_once(&self, kind: Request) {
-        let _in_flight = self.in_flight.lock().await;
+        let in_flight = self.in_flight.lock().await;
         let status = self.repository.status();
         let unneeded = match kind {
             Request::Forced => false,
@@ -170,11 +170,14 @@ impl Poller {
             Ok(Fetched::Superseded) => {}
             Ok(Fetched::Stopped) => schedule.stopped = true,
             Err(error) => {
-                log::warn!("could not fetch the features: {error}");
                 schedule.fresh_until = Some(Instant::now() + schedule.interval);
                 if self.configured.is_zero() {
                     self.gave_up.send_replace(Some(context.epoch));
                 }
+                // with nothing held, as the application's logger may use the provider
+                drop(schedule);
+                drop(in_flight);
+                log::warn!("could not fetch the features: {error}");
             }
         }
     }
