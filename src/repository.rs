@@ -30,7 +30,8 @@ pub enum Source {
     /// FeatureHub, your own server, or a custom transport.
     FeatureHub,
     /// A feature store, by its name (such as `local-yaml-store`). End the name of a store of your own in `-store`, as
-    /// FeatureHub's other SDKs tell stores by that; here it is a store whatever its name.
+    /// FeatureHub's other SDKs tell stores by that; here it is a store whatever its name. A transport's features are
+    /// never a store's: they are [`FeatureHub`](Self::FeatureHub).
     Store(&'static str),
 }
 
@@ -281,6 +282,11 @@ impl FeatureRepository {
     /// The features, if they are those of the context with this header. While a change of context is waiting for
     /// its features, no context is served; once the source has stopped, only the one the features belong to is.
     pub(crate) fn view_for(&self, header: &str) -> Option<Features> {
+        self.current_view_for(header).1
+    }
+
+    /// Whether the context is the one with this header, and its features as [`view_for`](Self::view_for) gives them.
+    pub(crate) fn current_view_for(&self, header: &str) -> (bool, Option<Features>) {
         let state = self.lock();
         let serves = state.status.has_features
             && if state.status.stopped() {
@@ -288,7 +294,7 @@ impl FeatureRepository {
             } else {
                 state.context.header == header && !state.status.awaiting_context
             };
-        serves.then(|| state.features.clone())
+        (state.context.header == header, serves.then(|| state.features.clone()))
     }
 
     // --- listening ---
@@ -778,8 +784,9 @@ fn held_under_another_key<'h>(
 }
 
 /// Whether a store's copy is from before the source renamed the feature held or changed its type, which FeatureHub does
-/// without a new version. One under another key is, if it is older too: the rest of its set is from then as well. The source's own features never are, nor is anything before the source has sent this context's:
-/// what is held then may be another context's.
+/// without a new version. One under another key is, if it is older too: the rest of its set is from then as well. The
+/// source's own features never are, nor is anything before the source has sent this context's: what is held then may be
+/// another context's.
 fn out_of_date(incoming: &FeatureState, held: &FeatureState, from_source: bool, fetched: bool) -> bool {
     !from_source
         && fetched

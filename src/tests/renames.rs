@@ -443,3 +443,51 @@ fn no_set_of_old_copies_changes_what_is_held() {
         assert_eq!(told.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }
+
+/// The other feature that a store has under a renamed one's key is ignored, but is still there: its own copy is kept
+/// (`out_of_date_store.key_in_use`).
+#[test]
+fn a_feature_that_is_ignored_for_its_key_keeps_the_copy_held() {
+    let current = [named("ling", "chago", 2), named("orm", "juad", 1)];
+    for key in ["uni", "tofu"] {
+        for version in [1, 2, 7] {
+            let (ling, orm) = (named("ling", key, 1), named("orm", "chago", version));
+            for set in [[&ling, &orm], [&orm, &ling]] {
+                let repository = FeatureRepository::new();
+                repository.set_features(current.iter().map(typed).collect(), Source::FeatureHub);
+                repository.set_features(set.into_iter().map(typed).collect(), Source::Store("fwend-store"));
+                let mut features = repository.features();
+                features.sort_by(|a, b| a.key.cmp(&b.key));
+                assert_eq!(features, current.iter().map(typed).map(Arc::new).collect::<Vec<_>>(), "{set:?}");
+            }
+        }
+    }
+}
+
+/// With nothing to show which is out of date, the last in a store's array is taken (`update_rule_other_feature`).
+#[test]
+fn the_last_of_two_with_one_key_is_taken_from_a_store() {
+    for (first, last) in [(1, 1), (5, 1), (1, 5)] {
+        let repository = FeatureRepository::new();
+        let last = named("orm", "chago", last);
+        let set = [named("ling", "chago", first), last.clone()];
+        repository.set_features(set.iter().map(typed).collect(), Source::Store("fwend-store"));
+        assert_eq!(repository.features(), [Arc::new(typed(&last))]);
+    }
+}
+
+/// A store can have several others under the renamed feature's key: each is ignored, and each keeps the copy held.
+#[test]
+fn several_features_under_a_kept_key_all_keep_the_copies_held() {
+    let current = [named("ling", "chago", 2), named("orm", "juad", 1), named("fiona", "uni", 1)];
+    for version in [2, 1] {
+        let set = [named("ling", "tofu", 1), named("orm", "chago", 2), named("fiona", "chago", version)];
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let repository = FeatureRepository::new();
+            repository.set_features(current.iter().map(typed).collect(), Source::FeatureHub);
+            let before = repository.view();
+            repository.set_features(order.map(|n| typed(&set[n])).to_vec(), Source::Store("fwend-store"));
+            assert_eq!(repository.view(), before, "version {version}, {order:?}");
+        }
+    }
+}

@@ -4,7 +4,7 @@ use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use async_trait::async_trait;
 use open_feature::provider::{FeatureProvider, ProviderMetadata, ProviderStatus, ResolutionDetails};
@@ -114,6 +114,46 @@ impl Events {
     }
 }
 
+/// One wait for a context's features, which the resolutions for that context share (`own_wait`). Each of them also queues
+/// for the turn, and the first to have it asks for the features.
+struct Wait {
+    header: String,
+    progress: watch::Sender<Progress>,
+}
+
+#[derive(Clone)]
+enum Progress {
+    /// Its turn has not come.
+    Queued,
+    /// The features have been asked for, and are waited for until then.
+    Asked(Instant),
+    /// With the features, or why there are none.
+    Ended(EvaluationResult<Features>),
+}
+
+impl Wait {
+    fn has_ended(&self) -> bool {
+        matches!(*self.progress.borrow(), Progress::Ended(_))
+    }
+}
+
+/// How a call waits for a context's features.
+enum Waiting {
+    /// Initialisation's: until the deadline at the latest, its turn included, and unless more changes than this have been
+    /// asked for when its turn comes, as those are newer.
+    Until { deadline: Instant, changes: u64 },
+    /// A resolution's: for as long as the wait it shares, which may be known.
+    Shared {
+        wait: Option<Arc<Wait>>,
+        /// Whether its context was the one there was when it began. If so it changes nothing: once another has taken over
+        /// it is overtaken. Until then, if nothing has asked for its features, it waits until the deadline.
+        was_current: bool,
+        deadline: Instant,
+    },
+    /// The application's own change: like a resolution's, but the source is asked again if its request failed.
+    Change,
+}
+
 struct Inner {
     config: Config,
     metadata: ProviderMetadata,
@@ -128,8 +168,8 @@ struct Inner {
     user: Mutex<Option<Option<String>>>,
     /// Held by the resolution that is changing the context, or waiting for its features.
     turn: tokio::sync::Mutex<()>,
-    /// When the wait for the last change of context ends.
-    asked_until: Mutex<Option<Instant>>,
+    /// The waits for a context's features that are queued for their turn, or have it, in order.
+    waits: Mutex<Vec<Weak<Wait>>>,
     /// How many changes of context have been asked for, whether or not their turn has come.
     changes: AtomicU64,
     /// How many times the transport has been asked for a context's features.
@@ -155,7 +195,7 @@ impl Attached {
             std::mem::take(&mut attached.stores)
         };
         for store in stores {
-            store.close();
+            close_one("a feature store", || store.close());
         }
     }
 
@@ -163,10 +203,17 @@ impl Attached {
         let mut attached = attached.lock().unwrap_or_else(PoisonError::into_inner);
         if attached.closed {
             drop(attached);
-            store.close();
+            close_one("a feature store", || store.close());
         } else {
             attached.stores.push(store.clone());
         }
+    }
+}
+
+/// Closes something of the application's: if it panics, the rest are still closed (`closing`).
+fn close_one(what: &str, close: impl FnOnce()) {
+    if catch_unwind(AssertUnwindSafe(close)).is_err() {
+        log::error!("{what} panicked as it was closed");
     }
 }
 
@@ -191,7 +238,7 @@ impl Inner {
         }
         self.events.emitted().closed = true;
         if let Some(transport) = &self.config.transport {
-            transport.close();
+            close_one("the connection", || transport.close());
         }
         Attached::close(&self.attached);
     }
@@ -256,7 +303,7 @@ impl FeatureHubProvider {
             closed: watch::Sender::new(false),
             user: Mutex::default(),
             turn: tokio::sync::Mutex::default(),
-            asked_until: Mutex::default(),
+            waits: Mutex::default(),
             changes: AtomicU64::new(0),
             asked: AtomicU64::new(0),
             answered: Arc::new(watch::Sender::new(0)),
@@ -310,7 +357,7 @@ impl FeatureHubProvider {
         }
         if self.0.config.sends_context {
             self.check_user(&context)?;
-            self.unless_closed(self.await_context(&context, self.deadline(), true, true)).await??;
+            self.unless_closed(self.await_context(&context, Waiting::Change, true)).await??;
         }
         Ok(())
     }
@@ -384,7 +431,7 @@ impl FeatureHubProvider {
         let mut closed = self.0.closed.subscribe();
         tokio::select! {
             biased; // one that was already closed waits for nothing
-            _ = closed.wait_for(|closed| *closed) => Err(shut_down()),
+            () = ends(&mut closed) => Err(shut_down()),
             result = waiting => Ok(result),
         }
     }
@@ -452,7 +499,8 @@ impl FeatureHubProvider {
         let own = named || (known == Some(None) && context.as_ref().is_some_and(|c| !c.wire().is_empty()));
         let given = context.as_ref().filter(|_| own).map(|context| header_of(&context.wire()));
         let mut late_change = false;
-        let mut changes = None; // how many had been asked for when the late one was
+        // one asked for after this, by a listener while the connection is made, say, is newer (`changed_by_a_listener`)
+        let changes = self.0.changes.load(Ordering::SeqCst);
         if !self.0.started.swap(true, Ordering::SeqCst) {
             if let Some(context) = &context {
                 let wire = context.wire();
@@ -467,10 +515,7 @@ impl FeatureHubProvider {
                     // may be waiting for the connection
                     match self.0.turn.try_lock() {
                         Ok(_turn) => _ = repository.change_context(&header, wire),
-                        Err(_) => {
-                            late_change = true;
-                            changes = Some(self.0.changes.load(Ordering::SeqCst));
-                        }
+                        Err(_) => late_change = true,
                     }
                 }
             }
@@ -488,11 +533,9 @@ impl FeatureHubProvider {
             }
         }
 
-        // one asked for while the connection was being made, by a listener say, is newer (`changed_by_a_listener`)
-        late_change &= changes.is_none_or(|changes| changes == self.0.changes.load(Ordering::SeqCst));
         if let Some(context) = context.filter(|_| late_change) {
             // what is below says whether they came
-            let _ = self.await_context(&context, deadline, false, ended).await;
+            let _ = self.await_context(&context, Waiting::Until { deadline, changes }, ended).await;
         }
 
         let mut status = repository.watch();
@@ -593,27 +636,59 @@ impl FeatureHubProvider {
         tokio::spawn(async move {
             tokio::select! {
                 biased; // one that was already closed starts nothing
-                _ = closed.wait_for(|closed| *closed) => {}
+                () = ends(&mut closed) => {}
                 () = starting => {}
             }
+        })
+    }
+
+    fn waits(&self) -> MutexGuard<'_, Vec<Weak<Wait>>> {
+        self.0.waits.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The last wait for this context that has not ended, if there is one.
+    fn wait_under_way(&self, header: &str) -> Option<Arc<Wait>> {
+        let waits = self.waits();
+        waits.iter().rev().filter_map(Weak::upgrade).find(|wait| wait.header == header && !wait.has_ended())
+    }
+
+    /// Whether no other context is queued after this one.
+    fn is_last(&self, header: &str) -> bool {
+        let waits = self.waits();
+        let last = waits.iter().rev().filter_map(Weak::upgrade).find(|wait| !wait.has_ended());
+        last.is_none_or(|last| last.header == header)
+    }
+
+    /// The wait to share, or a new one at the end of the queue. With `is_last`, only the last in the queue is shared: a
+    /// change that is made after another one is asked for after it.
+    fn join_wait(&self, header: &str, is_last: bool) -> Arc<Wait> {
+        let mut waits = self.waits();
+        waits.retain(|wait| wait.upgrade().is_some_and(|wait| !wait.has_ended()));
+        let mut queued = waits.iter().rev().filter_map(Weak::upgrade);
+        let shared = match is_last {
+            true => queued.next().filter(|wait| wait.header == header),
+            false => queued.find(|wait| wait.header == header),
+        };
+        shared.unwrap_or_else(|| {
+            let wait =
+                Arc::new(Wait { header: header.to_owned(), progress: watch::Sender::new(Progress::Queued) });
+            waits.push(Arc::downgrade(&wait));
+            wait
         })
     }
 
     /// Makes sure the features held are the context's, for a source that evaluates them for one context at a time
     /// (`single_context`), and gives them.
     ///
-    /// Resolutions take turns: one for another context starts a change, and it and those behind it wait.
-    ///
-    /// With `from_request`, a change that had to wait for the one before it has its whole wait from when it is asked for,
-    /// and those waiting for the same context share it. Otherwise one that never answers would use up the next one's.
+    /// Contexts take turns: a call for another one starts a change, and it and those behind it wait. Each has its whole
+    /// wait from when it is asked for, so that one that never answers does not use up the next one's.
     ///
     /// With `ask_again`, the source is asked again if its request failed, other than while this waited for its turn:
     /// callers at the same time share one request. A store's features do until it answers.
     async fn await_context(
         &self,
         context: &FeatureContext,
-        mut deadline: Instant,
-        from_request: bool,
+        waiting: Waiting,
         ask_again: bool,
     ) -> EvaluationResult<Features> {
         let repository = self.repository();
@@ -633,56 +708,109 @@ impl FeatureHubProvider {
                 });
             }
         };
-        if let Some(features) = repository.view_for(&header) {
+        let is_change = matches!(waiting, Waiting::Change);
+        if is_change {
+            self.0.changes.fetch_add(1, Ordering::SeqCst);
+        }
+        // with another context queued, a change to the one there is now has to come after it
+        if let Some(features) = repository.view_for(&header).filter(|_| !is_change || self.is_last(&header)) {
             if ask_again && !repository.status().fetched {
                 ask_source();
             }
             return Ok(features);
         }
 
-        let not_ready = |message: &str| failure(EvaluationErrorCode::ProviderNotReady, message);
-        let late = || not_ready("the features for this evaluation context have not arrived");
-        if repository.context().header != header {
-            self.0.changes.fetch_add(1, Ordering::SeqCst);
-        }
+        let is_current = || repository.context().header == header;
         let mut answers = self.0.answered.subscribe();
         let answered = *answers.borrow();
-        let is_current = || repository.context().header == header;
-        let shared = || *self.0.asked_until.lock().unwrap_or_else(PoisonError::into_inner);
-        let _turn = if from_request {
-            let mut status = repository.watch();
-            let mut turn = pin!(self.0.turn.lock());
-            loop {
-                status.borrow_and_update();
-                let current = is_current();
-                if current {
-                    deadline = shared().map_or(deadline, |until| until.max(deadline));
+        let (wait, was_current, deadline) = match waiting {
+            Waiting::Until { deadline, changes } => {
+                let _turn = timeout_at(deadline, self.0.turn.lock()).await.map_err(|_| late())?;
+                // with the turn, so that nothing newer can come between this and the change (`threads`)
+                if self.0.changes.load(Ordering::SeqCst) != changes {
+                    return Err(overtaken());
                 }
-                tokio::select! {
-                    biased;
-                    turn = &mut turn => break turn,
-                    // what has the turn ends its own wait
-                    () = sleep_until(deadline), if current => return Err(late()),
-                    _ = status.changed() => {}
+                let changed = repository.change_context(&header, wire);
+                if changed || (ask_again && *answers.borrow() == answered) {
+                    ask_source();
                 }
+                return self.arrival(&header, deadline, &mut answers).await;
             }
-        } else {
-            timeout_at(deadline, self.0.turn.lock()).await.map_err(|_| late())?
+            Waiting::Shared { wait, was_current, deadline } => {
+                if !was_current {
+                    self.0.changes.fetch_add(1, Ordering::SeqCst);
+                }
+                (wait.unwrap_or_else(|| self.join_wait(&header, false)), was_current, deadline)
+            }
+            Waiting::Change => (self.join_wait(&header, true), is_current(), self.deadline()),
         };
-        if from_request {
-            let mut until = self.0.asked_until.lock().unwrap_or_else(PoisonError::into_inner);
-            if !is_current() {
-                deadline = self.deadline();
-                *until = Some(deadline); // before the change, which those waiting for the same context see
-            } else if let Some(until) = *until {
-                deadline = deadline.max(until);
-            }
-        }
-        let changed = repository.change_context(&header, wire);
-        if changed || (ask_again && *answers.borrow() == answered) {
-            ask_source();
-        }
 
+        // one for the context there is already, which initialisation can have the turn for, has nothing to wait for first
+        let mut own = was_current.then_some(deadline);
+        let mut status = repository.watch();
+        let mut progress = wait.progress.subscribe();
+        let mut turn = pin!(self.0.turn.lock());
+        let _turn = loop {
+            status.borrow_and_update();
+            let until = match &*progress.borrow_and_update() {
+                Progress::Ended(result) => return result.clone(),
+                Progress::Asked(until) => Some(*until),
+                Progress::Queued => own,
+            };
+            // looked for after that, as the context is this one's before its features have been asked for
+            let begun = matches!(*progress.borrow(), Progress::Asked(_)) || (was_current && !is_change);
+            if begun && !is_current() {
+                // it ends before another context takes over
+                return match &*progress.borrow() {
+                    Progress::Ended(result) => result.clone(),
+                    _ => Err(overtaken()),
+                };
+            }
+            tokio::select! {
+                biased;
+                turn = &mut turn => break turn,
+                // the one that asked ends its own wait
+                () = sleep_until(until.unwrap_or_else(Instant::now)), if until.is_some() => {
+                    if until != own || is_current() {
+                        return Err(late());
+                    }
+                    own = None; // another context has taken over, and this one's turn is after it
+                }
+                _ = progress.changed() => {}
+                _ = status.changed() => {}
+            }
+        };
+        let progress = wait.progress.borrow().clone();
+        let deadline = match progress {
+            Progress::Ended(result) => return result,
+            // the one that asked was given up by the application
+            Progress::Asked(until) if is_current() => until,
+            Progress::Asked(_) => return Err(overtaken()),
+            // initialisation had asked for it, and then another took over
+            Progress::Queued if was_current && !is_change && !is_current() => return Err(overtaken()),
+            Progress::Queued => {
+                let changed = repository.change_context(&header, wire);
+                let deadline = own.filter(|_| !changed).unwrap_or_else(|| self.deadline());
+                wait.progress.send_replace(Progress::Asked(deadline));
+                if changed || (ask_again && *answers.borrow() == answered) {
+                    ask_source();
+                }
+                deadline
+            }
+        };
+        let result = self.arrival(&header, deadline, &mut answers).await;
+        wait.progress.send_replace(Progress::Ended(result.clone())); // before the next one's turn
+        result
+    }
+
+    /// Waits for the features of the context that has been asked for. The caller has the turn.
+    async fn arrival(
+        &self,
+        header: &str,
+        deadline: Instant,
+        answers: &mut watch::Receiver<u64>,
+    ) -> EvaluationResult<Features> {
+        let repository = self.repository();
         let polling = self.0.config.polling.as_deref();
         let mut status = repository.watch();
         let arrive = async {
@@ -690,7 +818,7 @@ impl FeatureHubProvider {
                 // before looking for the features, so that a change after it is seen
                 let stopped = status.borrow_and_update().stopped();
                 let all_answered = *answers.borrow_and_update() == self.0.asked.load(Ordering::SeqCst);
-                if let Some(features) = repository.view_for(&header) {
+                if let Some(features) = repository.view_for(header) {
                     return Ok(features);
                 }
                 if stopped {
@@ -714,9 +842,13 @@ impl FeatureHubProvider {
         }
     }
 
-    /// Whether [`await_context`](Self::await_context) is going to ask for this context's features.
-    fn is_changing(&self, context: &FeatureContext) -> bool {
-        self.repository().context().header != header_of(&context.wire())
+    /// Ends when the context is no longer the one with this header. Without one, it never ends.
+    async fn replaced(&self, header: Option<&str>) {
+        let Some(header) = header else { return std::future::pending().await };
+        let mut status = self.repository().watch();
+        while self.repository().context().header == header {
+            let _ = status.changed().await;
+        }
     }
 
     async fn resolve<T: Kind>(
@@ -736,13 +868,30 @@ impl FeatureHubProvider {
         }
         // before then, it would be for nobody (`first_request`)
         let may_ask = !*sends_context || self.0.context_known.load(Ordering::SeqCst);
-        let changing = match &context {
-            Ok(context) if *sends_context && may_ask => self.is_changing(context),
-            _ => false,
+        let header = match &context {
+            Ok(context) if *sends_context => Some(header_of(&context.wire())),
+            _ => None,
         };
+        // the features there were for the context to begin with, and the wait for them. Before the wait is over they are
+        // looked for, and after it they are held, so neither is missed
+        let mut wait = header.as_deref().and_then(|header| self.wait_under_way(header));
+        let (current, held) = match &header {
+            Some(header) => repository.current_view_for(header),
+            None => (true, None),
+        };
+        let changing = may_ask && !current;
+        if let (Some(header), true, None, None) = (&header, current, &wait, &held) {
+            wait = self.wait_under_way(header);
+        }
         // a change of context is a request already: one for the context before it would be wasted
         if let (Some(transport), true, false) = (transport, may_ask, changing) {
-            let _ = self.unless_closed(timeout_at(deadline, transport.refresh_if_stale())).await?;
+            let refresh = async {
+                tokio::select! {
+                    _ = timeout_at(deadline, transport.refresh_if_stale()) => {}
+                    () = self.replaced(header.as_deref()) => {} // it is overtaken: the poll is not for its context
+                }
+            };
+            self.unless_closed(refresh).await?;
         }
 
         let rejected = || {
@@ -760,8 +909,15 @@ impl FeatureHubProvider {
             }
         }
         let context = context?;
-        let features = if *sends_context {
-            let awaited = self.unless_closed(self.await_context(&context, deadline, true, false)).await?;
+        let features = if let Some(header) = header {
+            let awaited = match held {
+                // those the poll brought, or, if a newer context has taken over meanwhile, this one's own (`overtaken`)
+                Some(held) => Ok(repository.view_for(&header).unwrap_or(held)),
+                None => {
+                    let waiting = Waiting::Shared { wait, was_current: current, deadline };
+                    self.unless_closed(self.await_context(&context, waiting, false)).await?
+                }
+            };
             awaited.map_err(|error| {
                 let status = repository.status();
                 if !status.has_features && status.readiness == Readiness::Failed {
@@ -788,8 +944,26 @@ impl FeatureHubProvider {
 
 const SHUT_DOWN: &str = "the FeatureHub provider has been closed: create a new one";
 
+fn not_ready(message: &str) -> EvaluationError {
+    failure(EvaluationErrorCode::ProviderNotReady, message)
+}
+
+fn late() -> EvaluationError {
+    not_ready("the features for this evaluation context have not arrived")
+}
+
+fn overtaken() -> EvaluationError {
+    not_ready("the evaluation context was changed again before this one's features could be read")
+}
+
 fn shut_down() -> EvaluationError {
     failure(EvaluationErrorCode::ProviderNotReady, SHUT_DOWN)
+}
+
+/// Waits until the provider is closed. What `wait_for` gives holds a lock, which must go before the future that loses to
+/// this is dropped: that can hold something of the application's, which may use the provider as it goes (`no_locks`).
+async fn ends(closed: &mut watch::Receiver<bool>) {
+    let _ = closed.wait_for(|closed| *closed).await.map(|closed| *closed);
 }
 
 /// Waits until polling has failed and nothing asks again, if that can be.

@@ -71,8 +71,12 @@ context for each call.
 
 That user's own attributes may change, such as their plan. Resolving a flag with the changed context, or calling
 `provider.set_context` with it, fetches the features again, and every other call waits meanwhile, even if none had
-arrived before. If they do not arrive within `wait_for_ready`, the result is a `ProviderNotReady` error. A second change
-waits for the first to end, and only then has its own `wait_for_ready`.
+arrived before. If they do not arrive within `wait_for_ready`, the result is a `ProviderNotReady` error.
+
+If the attributes change again meanwhile, the second change waits for the first to end, and only then has its own
+`wait_for_ready`. So reading a flag can take longer than `wait_for_ready`; initialising the provider cannot. Flags read
+with the same attributes share one request and one wait. If newer attributes take over before a flag could be read, its
+result is a `ProviderNotReady` error, and never the value for the newer ones.
 
 The provider refuses any other user. **Give the user's targeting key each time you resolve a flag**: the first one is the
 provider's user, and a context with a different one gets an `InvalidContext` error, without a request. A flag resolved
@@ -332,9 +336,10 @@ if result.outcome == UpdateOutcome::Forbidden {
 Extending it
 ------------
 
-* `transport` replaces how features are fetched: implement `Transport` and fill the `FeatureRepository` it is given. If
-  your source is sent the evaluation context, take a `receiver()` from the repository for each request, and fill it
-  through that: it ignores features that arrive after the context has changed.
+* `transport` replaces how features are fetched: implement `Transport` and fill the `FeatureRepository` it is given. Its
+  features are FeatureHub's (`Source::FeatureHub`), and never a store's. If your source is sent the evaluation context,
+  take a `receiver()` from the repository for each request, and fill it through that: it ignores features that arrive
+  after the context has changed.
 * `store` adds a `FeatureStore`, which supplies features from elsewhere and can keep a copy of those that arrive. If it
   keeps each context's features apart, load them through a `receiver()` too, `with_source` naming your store.
 
@@ -351,7 +356,7 @@ Logging
 -------
 
 It logs with the [`log`](https://docs.rs/log) crate. Set up any logger, such as `env_logger`. A logger of your own may
-use the provider, but must not wait for another thread that uses it.
+use the provider, but must not wait for another thread that uses it. A slow one can delay a request or a retry.
 
 The provider's own messages never have an API key, or a URL's password or query. If you give it an `http_client` of your
 own, you are responsible for what that client logs, and for what an error report or trace can show of it. With reqwest's
