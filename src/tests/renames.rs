@@ -314,6 +314,28 @@ async fn a_renamed_feature_keeps_its_key_when_a_store_has_another_with_it() {
     }
 }
 
+/// FeatureHub has renamed one feature, and then given its old key to another: the store has both from before.
+#[tokio::test]
+async fn a_stores_old_copies_leave_a_key_that_was_passed_on() {
+    let current = json!([named("1", "always-wonder", 1), named("2", "keep-silent", 1)]);
+    let expected = pairs(&[("always-wonder", "1"), ("keep-silent", "2")]);
+    let old = [named("1", "keep-silent", 1), named("2", "tofu", 1)];
+    for order in [[0, 1], [1, 0]] {
+        for single in [false, true] {
+            let provider = holding(current.clone()).await;
+            let mut events = provider.events();
+            let set: Vec<_> = order.iter().map(|index| typed(&old[*index])).collect();
+            if single {
+                set.into_iter().for_each(|one| provider.repository().set_feature(one, Source::Store("juad")));
+            } else {
+                provider.repository().set_features(set, Source::Store("juad"));
+            }
+            assert_eq!(held(provider.repository()), expected, "{order:?}, single: {single}");
+            assert!(events.try_recv().is_err(), "{order:?}, single: {single}");
+        }
+    }
+}
+
 /// While a new context's features are awaited, the ones held are the last context's: a store's set must not make them
 /// the new one's, renamed or not.
 #[test]
@@ -337,5 +359,87 @@ async fn a_rename_that_is_refused_does_not_free_its_old_key() {
         let set: Vec<_> = set.into_iter().map(typed).collect();
         provider.repository().set_features(set, Source::Store("juad"));
         assert_eq!(held(provider.repository()), pairs(&[("ling", "1"), ("orm", "2"), ("uni", "3")]));
+    }
+}
+
+/// FeatureHub's set holds a renamed feature at a newer version than the store's copy: what the store has under the new
+/// key is from before the rename too (`out_of_date_store.key_in_use`).
+#[test]
+fn a_renamed_feature_keeps_its_key_when_the_stores_copy_is_older() {
+    let current = named("1", "always-wonder", 2);
+    let stale = named("1", "keep-silent", 1);
+    for version in [1, 5] {
+        let deleted = named("2", "always-wonder", version);
+        for set in [[&stale, &deleted], [&deleted, &stale]] {
+            let repository = FeatureRepository::new();
+            repository.set_features(vec![typed(&current)], Source::FeatureHub);
+            repository.set_features(set.into_iter().map(typed).collect(), Source::Store("juad-store"));
+            assert_eq!(repository.features(), [Arc::new(typed(&current))], "version {version}");
+        }
+    }
+}
+
+/// A store's set has a key twice, once from before a rename (`out_of_date_store.key_held_twice`).
+#[test]
+fn an_out_of_date_copy_does_not_hide_the_feature_that_has_its_key_now() {
+    let newer = named("1", "orm", 2);
+    let stale = named("2", "orm", 1);
+    for set in [[&newer, &stale], [&stale, &newer]] {
+        let repository = FeatureRepository::new();
+        let current = [named("1", "orm", 1), named("2", "kwong", 1)];
+        repository.set_features(current.iter().map(typed).collect(), Source::FeatureHub);
+        repository.set_features(set.into_iter().map(typed).collect(), Source::Store("juad-store"));
+        let mut features = repository.features();
+        features.sort_by(|a, b| a.key.cmp(&b.key));
+        assert_eq!(features, [Arc::new(typed(&current[1])), Arc::new(typed(&newer))]);
+    }
+}
+
+/// Every set that a store can have of the features held, none of it newer (conformance `renamed-feature-store`).
+#[test]
+fn no_set_of_old_copies_changes_what_is_held() {
+    const KEYS: [&str; 4] = ["ling", "orm", "tofu", "uni"];
+    const ORDERS: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+    let mut wrong = Vec::new();
+    for held_at in [[1, 1, 1], [2, 2, 2], [1, 2, 3]] {
+        let current: Vec<_> =
+            (0..3).map(|n| typed(&named(&n.to_string(), KEYS[n], held_at[n] as i64))).collect();
+        let repository = FeatureRepository::new();
+        repository.set_features(current, Source::FeatureHub);
+        let before = repository.view();
+        let told = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = told.clone();
+        let _subscription = repository.subscribe(move |event| {
+            if matches!(event, RepositoryEvent::FeaturesChanged { .. } | RepositoryEvent::Readiness(_)) {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        for keys in 0..64 {
+            for versions in 0..27 {
+                let key = |n: usize| KEYS[keys / 4usize.pow(n as u32) % 4];
+                let version = |n: usize| versions / 3usize.pow(n as u32) % 3 + 1;
+                if (0..3).any(|n| version(n) > held_at[n]) {
+                    continue;
+                }
+                for order in ORDERS {
+                    let copy = |n: usize| typed(&named(&n.to_string(), key(n), version(n) as i64));
+                    let set: Vec<_> = order.into_iter().map(copy).collect();
+                    let what = format!(
+                        "{:?}",
+                        set.iter().map(|f| (f.id.clone(), f.key.clone(), f.version)).collect::<Vec<_>>()
+                    );
+                    repository.set_features(set, Source::Store("juad-store"));
+                    if repository.view() != before {
+                        wrong.push(what);
+                        repository.set_features(
+                            before.values().map(|f| (**f).clone()).collect(),
+                            Source::FeatureHub,
+                        );
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "held at {held_at:?}: {} wrong, such as {:?}", wrong.len(), &wrong[..1]);
+        assert_eq!(told.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

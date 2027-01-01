@@ -71,7 +71,8 @@ context for each call.
 
 That user's own attributes may change, such as their plan. Resolving a flag with the changed context, or calling
 `provider.set_context` with it, fetches the features again, and every other call waits meanwhile, even if none had
-arrived before. If they do not arrive within `wait_for_ready`, the result is a `ProviderNotReady` error.
+arrived before. If they do not arrive within `wait_for_ready`, the result is a `ProviderNotReady` error. A second change
+waits for the first to end, and only then has its own `wait_for_ready`.
 
 The provider refuses any other user. **Give the user's targeting key each time you resolve a flag**: the first one is the
 provider's user, and a context with a different one gets an `InvalidContext` error, without a request. A flag resolved
@@ -155,6 +156,9 @@ let provider = FeatureHubProvider::builder()
 
 The interval must be at least 5 seconds, or zero to fetch the features once and never again. FeatureHub can set a
 different interval for an environment.
+
+With an interval of zero, nothing asks again by itself if that request fails. Initialise the provider again to
+retry, or, with a server-evaluated key, call `provider.set_context` with the user's context.
 
 `header` adds a header to every request, and `http_client` uses a `reqwest::Client` of your own, with a proxy for
 instance. Do not set `x-featurehub`, `If-None-Match` or `Last-Event-ID` as default headers of that client: they belong

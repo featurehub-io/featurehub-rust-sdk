@@ -1127,6 +1127,106 @@ async fn a_context_whose_request_failed_is_asked_for_again_though_a_store_has_it
     assert_eq!(server.count(), 3, "it has answered");
 }
 
+/// An empty full set is an answer too, from FeatureHub or a transport of the application's own.
+#[tokio::test]
+async fn a_context_that_was_answered_with_no_features_is_not_asked_for_again() {
+    for stored in [false, true] {
+        let server = Server::start(|_| Answer::features(json!([]))).await;
+        let builder = once(&server, SERVER_KEY);
+        let builder = if stored { builder.store(PerContext) } else { builder };
+        let mut provider = builder.build().unwrap();
+        provider.initialize(&in_city("isaan")).await;
+        let repository = provider.repository().clone();
+        eventually("the empty set", || repository.status().fetched).await;
+        assert_eq!(repository.features(), [], "stored: {stored}");
+        for _ in 0..2 {
+            provider.set_context(&in_city("isaan")).await.unwrap();
+            provider.initialize(&in_city("isaan")).await;
+        }
+        tokio::time::sleep(millis(50)).await;
+        assert_eq!(server.count(), 1, "stored: {stored}");
+    }
+
+    struct Empty(TransportTarget, Arc<AtomicUsize>);
+    #[async_trait]
+    impl Transport for Empty {
+        async fn start(&self) {
+            self.context_changed().await;
+        }
+        async fn context_changed(&self) {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            self.0.repository.set_features(Vec::new(), Source::FeatureHub);
+        }
+        fn close(&self) {}
+    }
+    let told = Arc::new(AtomicUsize::new(0));
+    let counted = told.clone();
+    let builder = builder().send_context(true).store(PerContext);
+    let provider = initialised(builder.transport(move |target| Empty(target, counted))).await;
+    provider.set_context(&in_city("isaan")).await.unwrap();
+    let before = told.load(Ordering::SeqCst);
+    provider.set_context(&in_city("isaan")).await.unwrap();
+    tokio::time::sleep(millis(50)).await;
+    assert_eq!((before, told.load(Ordering::SeqCst)), (2, 2));
+}
+
+/// Conformance `polling-zero-interval`: building another context asks for nothing with such a key, so this is the only
+/// way to ask again, also if a store has made the provider ready (`context_changed.initialised_again`).
+#[tokio::test]
+async fn initialising_again_with_an_interval_of_zero_asks_again_until_a_request_succeeds() {
+    for mode in [ConnectMode::ActivePolling, ConnectMode::PassivePolling] {
+        for stored in [false, true] {
+            let what = format!("{mode:?}, stored: {stored}");
+            let server = Server::start(|asked| match asked.number {
+                1 | 2 => Answer::status(503),
+                _ => evaluated(asked),
+            })
+            .await;
+            let builder = once(&server, CLIENT_KEY).mode(mode);
+            let builder = if stored { builder.store(PerContext) } else { builder };
+            let mut provider = builder.build().unwrap();
+            for count in [1, 2, 3, 3] {
+                provider.initialize(&EvaluationContext::default()).await;
+                tokio::time::sleep(millis(100)).await; // the store's features do meanwhile
+                assert_eq!(server.count(), count, "{what}");
+            }
+            assert_eq!(read(&provider, "isaan").await, Ok("for nowhere".into()), "{what}");
+        }
+    }
+}
+
+/// Brings the context's features, and then fails.
+struct AnswersThenFails(TransportTarget, Arc<AtomicUsize>);
+
+#[async_trait]
+impl Transport for AnswersThenFails {
+    async fn start(&self) {
+        self.0.repository.set_features(vec![feature("1", 1, "free")], Source::FeatureHub);
+    }
+    async fn context_changed(&self) {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        self.0.repository.set_features(vec![feature("1", 1, "paid")], Source::FeatureHub);
+        panic!("always wonder");
+    }
+    fn close(&self) {}
+}
+
+#[tokio::test]
+async fn a_transport_that_fails_after_a_full_set_has_answered() {
+    let plan = |plan: &str| user("lingling").with_custom_field("plan", plan);
+    let told = Arc::new(AtomicUsize::new(0));
+    let counted = told.clone();
+    let builder = builder().send_context(true).transport(move |target| AnswersThenFails(target, counted));
+    let mut provider = builder.build().unwrap();
+    provider.initialize(&plan("free")).await;
+    for _ in 0..3 {
+        provider.set_context(&plan("paid")).await.unwrap();
+        tokio::time::sleep(millis(20)).await;
+    }
+    assert_eq!(provider.resolve_string_value("ling-orm", &plan("paid")).await.unwrap().value, "paid");
+    assert_eq!(told.load(Ordering::SeqCst), 1);
+}
+
 #[tokio::test]
 async fn a_transport_that_fails_as_it_is_made_has_failed() {
     let provider = builder()

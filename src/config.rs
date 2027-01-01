@@ -168,7 +168,8 @@ impl FeatureHubProviderBuilder {
     }
 
     /// The longest to wait for features: to initialise, and, with a server-evaluated key, when its one user's
-    /// attributes change. 10 seconds by default.
+    /// attributes change. A change waits for the one before it first, and this is then from when it is asked for itself.
+    /// 10 seconds by default.
     pub fn wait_for_ready(mut self, wait: Duration) -> Self {
         self.wait_for_ready = wait;
         self

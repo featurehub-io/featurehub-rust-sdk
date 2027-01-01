@@ -1,5 +1,6 @@
 //! The features held, and what happens as they arrive (featurehub-protocol.yaml `repository`).
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -28,7 +29,8 @@ pub enum Readiness {
 pub enum Source {
     /// FeatureHub, your own server, or a custom transport.
     FeatureHub,
-    /// A feature store, by its name (such as `local-yaml-store`).
+    /// A feature store, by its name (such as `local-yaml-store`). End the name of a store of your own in `-store`, as
+    /// FeatureHub's other SDKs tell stores by that; here it is a store whatever its name.
     Store(&'static str),
 }
 
@@ -143,6 +145,13 @@ impl Listeners {
         self.queue.push_back((self.listeners.clone(), event));
     }
 
+    /// Gives the listener back, to be dropped once the lock is released.
+    #[must_use]
+    fn remove(&mut self, id: u64) -> Option<(u64, Listener)> {
+        let index = self.listeners.iter().position(|(other, _)| *other == id)?;
+        Some(self.listeners.remove(index))
+    }
+
     /// Whether there is something to deliver that nothing is delivering: the caller then is.
     fn begin(&mut self) -> bool {
         let begins = !self.delivering && !self.queue.is_empty();
@@ -172,8 +181,12 @@ impl Drop for RepositorySubscription {
     fn drop(&mut self) {
         if let Some(repository) = self.repository.upgrade() {
             let mut state = repository.lock();
-            state.own.listeners.retain(|(id, _)| *id != self.id);
-            state.applications.listeners.retain(|(id, _)| *id != self.id);
+            let own = state.own.remove(self.id);
+            let applications = state.applications.remove(self.id);
+            // what a listener holds is the application's, and can use the repository as it is dropped: the last clone of
+            // the provider does
+            drop(state);
+            drop((own, applications));
         }
     }
 }
@@ -765,15 +778,18 @@ fn held_under_another_key<'h>(
 }
 
 /// Whether a store's copy is from before the source renamed the feature held or changed its type, which FeatureHub does
-/// without a new version. The source's own features never are, nor is anything before the source has sent this context's:
+/// without a new version. One under another key is, if it is older too: the rest of its set is from then as well. The source's own features never are, nor is anything before the source has sent this context's:
 /// what is held then may be another context's.
 fn out_of_date(incoming: &FeatureState, held: &FeatureState, from_source: bool, fetched: bool) -> bool {
     !from_source
         && fetched
         && !held.id.is_empty()
         && incoming.id == held.id
-        && incoming.version == held.version
-        && (incoming.key != held.key || incoming.feature_type != held.feature_type)
+        && match incoming.version.cmp(&held.version) {
+            Ordering::Less => incoming.key != held.key,
+            Ordering::Equal => incoming.key != held.key || incoming.feature_type != held.feature_type,
+            Ordering::Greater => false,
+        }
 }
 
 /// A full set, with the features held in place of those the update rule rejects.
