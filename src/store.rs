@@ -55,6 +55,11 @@ pub trait FeatureStore: Send + Sync + 'static {
     /// [its context](crate::ContextReceiver::context_header), and give them to it, with this store as its
     /// [source](crate::ContextReceiver::with_source): they are ignored if the context has changed.
     ///
+    /// The connection is made once every store has attached, or [`wait_for_ready`] has passed. So do not wait here for
+    /// another thread that reads a flag or changes the user's context: it may be waiting for that connection.
+    ///
+    /// [`wait_for_ready`]: crate::FeatureHubProviderBuilder::wait_for_ready
+    ///
     /// If it fails, that is logged and the provider carries on without the store.
     async fn attach(&self, target: StoreTarget) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
